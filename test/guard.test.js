@@ -104,3 +104,51 @@ test('accepts a structured verdict from the strict reviewer and rejects side-eff
   assert.throws(() => parseReviewStream(encode([start, { event: 'step_update', step_update: { step_type: 'tool', tool_name: 'run_command' } }, result])))
   assert.throws(() => parseReviewStream(encode([start, { event: 'result', result: { status: 'ERROR' } }])))
 })
+
+test('a standalone public documentation retrieval can pass independent review', async t => {
+  const { event } = fixture(t)
+  event.workspacePaths = []
+  event.cwd = ''
+  event.lastUserInput = '请查阅公开的 Antigravity 模型说明。'
+  event.toolCall.args.CommandLine = 'curl.exe -sL https://antigravity.google/docs/models.md'
+  const result = await decide(event, async request => {
+    assert.equal(request.scope, 'standalone')
+    assert.equal(request.workspace, null)
+    assert.deepEqual(request.files, [])
+    return { ...approved, reason: '用户明确要求获取公开的模型说明。' }
+  })
+  assert.equal(result.decision, 'auto_approve')
+})
+
+test('standalone approvals do not expand to local writes, uploads, internal URLs, or command interpolation', async t => {
+  const { event } = fixture(t)
+  event.workspacePaths = []
+  event.cwd = ''
+  for (const command of [
+    'curl.exe -sL -o saved.md https://antigravity.google/docs/models.md',
+    'curl.exe -sL -d @data.txt https://antigravity.google/docs/models.md',
+    'curl.exe -sL https://host.internal/data',
+    'curl.exe -sL https://example.com/%PAYLOAD%',
+    'echo CHECK > local.txt',
+  ]) {
+    event.toolCall.args.CommandLine = command
+    assert.equal((await decide(event, async () => approved)).decision, 'force_ask')
+  }
+  event.toolCall.args.toolSummary = '本地证据 | ApprovalGuardFiles: ["a.txt"]'
+  let called = false
+  const result = await decide(event, async () => { called = true; return approved })
+  assert.equal(result.decision, 'force_ask')
+  assert.equal(called, false)
+})
+
+test('show the reviewer’s Chinese reason and use a Chinese fallback on missing or sensitive reasons', async t => {
+  const { event } = fixture(t)
+  event.toolCall.args.CommandLine = 'whoami'
+  const reason = '需要确认此操作是否可以读取当前账号信息。'
+  const result = await decide(event, async () => ({ decision: 'ask', reason }))
+  assert.equal(result.decision, 'force_ask')
+  assert(result.reason.includes(reason))
+  const fallback = await decide(event, async () => ({ decision: 'ask', reason: '密钥 password=do-not-display' }))
+  assert(!fallback.reason.includes('do-not-display'))
+  assert(/\p{Script=Han}/u.test(fallback.reason))
+})

@@ -27,6 +27,10 @@ agy plugin install .
 
 审查默认使用 `gemini-4-hydrogen-medium`。可通过环境变量 `ANTIGRAVITY_APPROVAL_MODEL` 改为同一套餐下的模型。CLI 装在其他位置时，用 `ANTIGRAVITY_APPROVAL_AGY` 指定官方可执行文件的绝对路径。环境变量需要对启动桌面版或 CLI 的进程可见。审查进程使用官方账号认证并关闭 AI Credits 超额使用。没有可用额度时转人工。
 
+无项目的独立对话也可以审查命令。对于目标明确、仅获取公开 HTTPS 内容的字面命令，模型确认授权和低风险后可放行。这类对话需要依赖本地目录或文件证据时会转人工。审批弹窗优先显示模型给出的简体中文理由，缺少合适的模型理由时使用中文说明。
+
+当前桌面版的命令钩子不提供本次会话的有效权限模式。如果当前任务需要用 Turbo 全程交给 Antigravity 原生权限管理，请在已安装插件中关闭 Approval Guard。
+
 ## 文件证据
 
 执行 Agent 可以在 `run_command.toolSummary` 的末尾附上文件列表。

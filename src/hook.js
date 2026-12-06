@@ -13,6 +13,6 @@ try {
   const event = JSON.parse(Buffer.concat(chunks).toString('utf8'))
   decision = await decide(event, reviewWithAgy)
 } catch {
-  decision = { decision: 'force_ask', reason: 'Approval Guard: the hook could not verify this request.' }
+  decision = { decision: 'force_ask', reason: 'Approval Guard · 无法核实这次命令调用，请人工确认。' }
 }
 process.stdout.write(JSON.stringify(decision) + '\n')
