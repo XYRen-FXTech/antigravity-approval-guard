@@ -11,6 +11,18 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^ask_question$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./src/hook.js --post",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

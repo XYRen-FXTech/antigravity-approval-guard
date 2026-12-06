@@ -1,5 +1,6 @@
 import { decide } from './guard.js'
 import { reviewWithAgy } from './reviewer.js'
+import { approvalStore } from './user-authorization.js'
 
 const chunks = []
 let size = 0
@@ -11,8 +12,15 @@ try {
     chunks.push(chunk)
   }
   const event = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-  decision = await decide(event, reviewWithAgy)
+  const approvals = approvalStore()
+  if (event.hookEventName === 'PostToolUse') {
+    approvals.record(event)
+    decision = {}
+  } else {
+    decision = await decide(event, reviewWithAgy, approvals)
+  }
 } catch {
-  decision = { decision: 'force_ask', reason: 'Approval Guard · 无法核实这次命令调用，请人工确认。' }
+  decision = process.argv.includes('--post') ? {}
+    : { decision: 'deny', reason: 'Approval Guard · 无法核实这次命令调用，请补齐上下文后重试。' }
 }
 process.stdout.write(JSON.stringify(decision) + '\n')

@@ -1,12 +1,12 @@
 import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs'
-import { extname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { extname, isAbsolute, parse, relative, resolve, sep } from 'node:path'
 
 const privateName = /secret|credential|password|passwd|token|^id_(?:rsa|ed25519)|\.(?:pem|key|p12|pfx|kdbx)$/i
 const deviceName = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i
 const textExtension = new Set([
   '.c', '.cpp', '.cs', '.css', '.go', '.h', '.html', '.java', '.js', '.json', '.jsx',
   '.md', '.mjs', '.cjs', '.ps1', '.py', '.rb', '.rs', '.sh', '.sql', '.toml', '.ts', '.tsx',
-  '.txt', '.vue', '.xml', '.yaml', '.yml',
+  '.txt', '.vue', '.xml', '.yaml', '.yml', '.log', '.csv', '.tsv', '.ini', '.rst', '.bash', '.zsh', '.bat', '.cmd',
 ])
 
 export function hasLikelySecret(text) {
@@ -67,6 +67,29 @@ export function textFile(entry, maxBytes) {
   if (!entry?.info.isFile() || entry.info.nlink !== 1 || entry.info.size > maxBytes) return false
   return textExtension.has(extname(entry.path).toLowerCase())
     || /^(?:readme|license|changelog|makefile|dockerfile)$/i.test(entry.path.split(sep).at(-1))
+}
+
+export function readTarget(cwd, requested) {
+  if (!localPath(requested)) return
+  try {
+    let base = cwd
+    if (isAbsolute(requested)) {
+      base = parse(requested).root
+      if (sep === '\\' && !/^[A-Za-z]:[\\/]$/.test(base)) return
+    }
+    if (!localPath(base) || !isAbsolute(base) || relative(base, realpathSync(base)) !== '') return
+    // Leading ../ can name a sibling directory. Reject embedded parent
+    // traversals so lexical resolution cannot hide a symlink in the prefix.
+    const parts = requested.replace(/^[A-Za-z]:[\\/]/, '').split(/[\\/]/).filter(part => part && part !== '.')
+    while (!isAbsolute(requested) && parts[0] === '..') parts.shift()
+    if (parts.includes('..')) return
+    const path = resolve(base, requested)
+    const root = parse(path).root
+    const entry = scopedPath(root, root, path)
+    if (textFile(entry, 256 * 1024)) return entry.path
+  } catch {
+    return undefined
+  }
 }
 
 function sameFile(a, b) {

@@ -1,0 +1,104 @@
+import { createHash, randomBytes } from 'node:crypto'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { hasLikelySecret } from './workspace.js'
+
+const positive = '允许执行这条命令'
+const negative = '不允许执行'
+const idPattern = /^AGY-[a-f0-9]{24}$/
+const ttl = 10 * 60 * 1000
+
+export function directUser(event) {
+  return typeof event.conversationId === 'string' && Boolean(event.conversationId)
+    && event.conversationId === event.rootConversationId
+}
+
+function digest(value) {
+  return createHash('sha256').update(value).digest('hex')
+}
+
+function fingerprint(event) {
+  const a = event.toolCall.args
+  return digest(JSON.stringify([
+    event.conversationId, a.CommandLine, a.Cwd, event.cwd, event.workspacePaths ?? [],
+    Boolean(a.BypassSandbox), Boolean(a.IsDaemon), Boolean(a.RunPersistent),
+    a.RequestedTerminalID ?? null, a.NotificationTimeoutSeconds ?? null,
+  ]))
+}
+
+export function approvalStore(root = join(process.env.PLUGIN_DATA || join(homedir(), '.gemini', 'approval-guard'), 'approvals')) {
+  const file = (id, kind) => join(root, id + '.' + kind + '.json')
+  function read(id, kind) {
+    if (!idPattern.test(id ?? '')) return
+    try {
+      return JSON.parse(readFileSync(file(id, kind), 'utf8'))
+    } catch {
+      return undefined
+    }
+  }
+
+  return {
+    request(event, reason) {
+      const command = event.toolCall?.args?.CommandLine
+      const cwd = event.toolCall?.args?.Cwd ?? event.cwd ?? ''
+      if (!directUser(event) || typeof command !== 'string' || command.length > 700
+        || hasLikelySecret(command) || hasLikelySecret(cwd)) return ''
+      const id = 'AGY-' + randomBytes(12).toString('hex')
+      const question = [
+        'Approval Guard ' + id,
+        '当前需要核对的事项 ' + reason,
+        '仅授权执行以下命令一次。',
+        command,
+        '工作目录 ' + (cwd || '当前 Antigravity 终端目录'),
+      ].join('\n')
+      try {
+        mkdirSync(root, { recursive: true, mode: 0o700 })
+        writeFileSync(file(id, 'request'), JSON.stringify({
+          scope: fingerprint(event), question: digest(question), conversation: event.conversationId,
+          expiresAt: Date.now() + ttl,
+        }), { flag: 'wx', mode: 0o600 })
+      } catch {
+        return ''
+      }
+      return '也可以用原生 ask_question 原样提出这个单选问题 ' + JSON.stringify(question)
+        + '，选项为“' + positive + '”和“' + negative + '”。只有用户同意时才重试，并在 toolSummary 末尾加入“ | ApprovalGuardAuthorization: ' + id + '”。'
+    },
+
+    record(event) {
+      if (!directUser(event) || event.hookEventName !== 'PostToolUse' || event.toolCall?.name !== 'ask_question'
+        || ![undefined, '', false].includes(event.error) || typeof event.result !== 'string') return
+      const questions = event.toolCall.args?.questions
+      if (!Array.isArray(questions) || questions.length !== 1 || !questions[0]) return
+      const { question, options, is_multi_select: multi } = questions[0]
+      if (typeof question !== 'string' || multi !== false || !Array.isArray(options)
+        || options.length !== 2 || options[0] !== positive || options[1] !== negative) return
+      const id = /^Approval Guard (AGY-[a-f0-9]{24})\n/.exec(question)?.[1]
+      const request = read(id, 'request')
+      if (!request || request.conversation !== event.conversationId
+        || request.expiresAt < Date.now() || request.question !== digest(question)) return
+      const answer = /^Created At: [^\r\n]+\r?\nCompleted At: [^\r\n]+\r?\nA1: ([^\r\n]+)\r?\n?$/.exec(event.result)?.[1]
+      if (answer !== positive && answer !== negative) return
+      try {
+        writeFileSync(file(id, 'answer'), JSON.stringify({ approved: answer === positive }), { flag: 'wx', mode: 0o600 })
+      } catch {
+        // This question already has a recorded response.
+      }
+    },
+
+    take(event, id) {
+      if (!directUser(event) || !idPattern.test(id ?? '')) return
+      const request = read(id, 'request')
+      const answer = read(id, 'answer')
+      if (!request || answer?.approved !== true || request.expiresAt < Date.now()
+        || request.conversation !== event.conversationId || request.scope !== fingerprint(event)) return
+      try {
+        writeFileSync(file(id, 'used'), '', { flag: 'wx', mode: 0o600 })
+        return { source: 'Antigravity ask_question', scope: 'exact command and working directory', userConfirmed: true }
+      } catch {
+        // Concurrent retries cannot reuse an answer.
+        return undefined
+      }
+    },
+  }
+}

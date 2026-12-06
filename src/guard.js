@@ -1,12 +1,15 @@
+import { relative, resolve } from 'node:path'
+import { invokedScript, ordinaryRead } from './command-evidence.js'
 import { matchFastPath } from './fast-path.js'
 import { standaloneReadOnly } from './standalone.js'
+import { directUser } from './user-authorization.js'
 import { hasLikelySecret, readEvidence, workspaceScope } from './workspace.js'
 
 const knownArgs = new Set([
   'CommandLine', 'Cwd', 'WaitMsBeforeAsync', 'toolSummary', 'IsDaemon',
   'RunPersistent', 'RequestedTerminalID', 'NotificationTimeoutSeconds', 'BypassSandbox',
 ])
-const ask = reason => ({ decision: 'force_ask', reason: 'Approval Guard · ' + reason })
+const reject = reason => ({ decision: 'deny', reason: 'Approval Guard · ' + reason })
 const approve = reason => ({ decision: 'auto_approve', reason: 'Approval Guard · ' + reason })
 
 function reviewerReason(verdict, fallback) {
@@ -18,18 +21,25 @@ function reviewerReason(verdict, fallback) {
 function toolSummary(value) {
   if (value === undefined) return { summary: '', files: [] }
   if (typeof value !== 'string' || Buffer.byteLength(value) > 2048) throw new Error('Invalid tool summary')
+  const authorizationMarker = ' | ApprovalGuardAuthorization: '
+  const approvalIndex = value.lastIndexOf(authorizationMarker)
+  const authorization = approvalIndex < 0 ? undefined : value.slice(approvalIndex + authorizationMarker.length).trim()
+  if (approvalIndex >= 0) {
+    if (!/^AGY-[a-f0-9]{24}$/.test(authorization)) throw new Error('Invalid authorization token')
+    value = value.slice(0, approvalIndex)
+  }
   const marker = ' | ApprovalGuardFiles: '
   const index = value.indexOf(marker)
-  if (index < 0) return { summary: value, files: [] }
+  if (index < 0) return { summary: value, files: [], authorization }
   const files = JSON.parse(value.slice(index + marker.length))
   if (!Array.isArray(files) || files.length > 4
     || files.some(file => typeof file !== 'string' || !file.trim() || file.length > 260)) {
     throw new Error('Invalid evidence list')
   }
-  return { summary: value.slice(0, index), files: [...new Set(files)] }
+  return { summary: value.slice(0, index), files: [...new Set(files)], authorization }
 }
 
-export async function decide(event, review) {
+export async function decide(event, review, approvals) {
   if (event?.hookEventName !== 'PreToolUse' || event.toolCall?.name !== 'run_command') {
     return { decision: 'allow' }
   }
@@ -37,59 +47,84 @@ export async function decide(event, review) {
   if (!args || Array.isArray(args) || typeof args !== 'object'
     || !Object.keys(args).every(key => knownArgs.has(key)) || typeof args.CommandLine !== 'string'
     || !args.CommandLine.trim() || Buffer.byteLength(args.CommandLine) > 12_000) {
-    return ask('终端参数无法核实，请人工确认命令。')
+    return reject('终端参数无法核实，请核对后重新提交。')
   }
   const scope = workspaceScope(event)
   const standalone = event.workspacePaths === undefined
     || Array.isArray(event.workspacePaths) && event.workspacePaths.length === 0
-  if (!scope && !standalone) return ask('当前工作目录无法核实为项目内的目录，请确认命令的工作路径。')
   const cwd = scope?.cwd ?? args.Cwd ?? event.cwd ?? null
 
-  const needsManualApproval = Boolean(args.BypassSandbox || args.IsDaemon || args.RunPersistent
+  const requiresNativePermission = Boolean(args.BypassSandbox || args.IsDaemon || args.RunPersistent
     || args.RequestedTerminalID || args.NotificationTimeoutSeconds)
-  const fastPath = scope && !needsManualApproval && matchFastPath(args.CommandLine, scope)
+  const fastPath = scope && !requiresNativePermission && matchFastPath(args.CommandLine, scope)
   if (fastPath) return approve(fastPath + '.')
 
+  if (!directUser(event)) return reject('该命令来自子会话，无法核实直接用户授权。请由主 Agent 核对后提交。')
   if (typeof event.lastUserInput !== 'string' || !event.lastUserInput.trim()
     || Buffer.byteLength(event.lastUserInput) > 12_000
     || [event.lastUserInput, JSON.stringify(args), cwd, scope?.root].some(hasLikelySecret)) {
-    return ask('授权上下文缺失、过长或可能含敏感信息，请人工确认。')
+    return reject('授权上下文缺失、过长或可能含敏感信息，请向用户核实需求或缩小命令范围后重试。')
+  }
+  const readTargets = ordinaryRead(args.CommandLine, cwd)
+  if (!scope && !standalone && !readTargets) {
+    return reject('当前工作目录无法核实为项目内目录。请修正工作路径，或用明确的只读文件命令。')
+  }
+  if (requiresNativePermission) return reject('此命令请求沙箱外执行、持久运行或复用终端，请改成普通前台命令。')
+
+  const hasVerifiableScope = Boolean(scope || readTargets || standaloneReadOnly(args.CommandLine))
+  const retry = (reason, allowQuestion = hasVerifiableScope) => {
+    const question = allowQuestion ? approvals?.request(event, reason) : ''
+    return reject(reason + (question ? ' ' + question : ' 请补齐上下文或修改命令后重试。'))
   }
 
   let evidence
+  let userApproval
   let verdict
   try {
-    const { summary, files } = toolSummary(args.toolSummary)
-    if (!scope && files.length) return ask('当前对话没有项目目录，无法核实附带的本地文件，请人工确认。')
+    const { summary, files, authorization } = toolSummary(args.toolSummary)
+    if (!scope && files.length) return reject('当前命令没有可核实的项目目录，无法收集附带文件证据。普通只读命令可直接指定本地文件。')
     evidence = files.map(file => readEvidence(scope, file))
+    userApproval = authorization ? approvals?.take(event, authorization) : undefined
+    if (authorization && !userApproval) return retry('未能核实这次重试附带的用户授权。', false)
+    const script = invokedScript(args.CommandLine)
+    const inspected = script && scope
+      && evidence.some(file => relative(resolve(scope.cwd, script), resolve(scope.root, file.path)) === '')
+    if (script && !inspected && !userApproval) {
+      return retry('缺少将要执行的脚本内容。请用 ApprovalGuardFiles 附上该脚本后重试。')
+    }
     verdict = await review({
       userRequest: event.lastUserInput,
-      scope: standalone ? 'standalone' : 'workspace',
-      workspace: scope?.root ?? null,
-      cwd,
-      command: args.CommandLine,
-      toolArguments: { ...args, CommandLine: undefined, Cwd: undefined, toolSummary: undefined },
-      agentSummary: summary,
-      files: evidence.map(({ path, text }) => ({ path, text })),
+      userApproval,
+      action: {
+        scope: scope ? 'workspace' : standalone ? 'standalone' : 'outside-workspace',
+        workspace: scope?.root ?? null,
+        cwd,
+        command: args.CommandLine,
+        toolArguments: { ...args, CommandLine: undefined, Cwd: undefined, toolSummary: undefined },
+        agentSummary: summary,
+        verifiedReadTargets: readTargets ?? [],
+        scriptEvidence: script ? (inspected ? 'provided' : 'missing') : undefined,
+        files: evidence.map(({ path, text }) => ({ path, text })),
+      },
     })
   } catch {
-    return ask('未能核实审查结果或附带的文件证据，请人工确认。')
+    return reject('未能核实审查结果或附带的文件证据，请检查并补齐与本次命令有关的普通文本文件后重试。')
   }
 
   if (verdict?.decision === 'deny') {
     return { decision: 'deny', reason: 'Approval Guard · ' + reviewerReason(verdict, '独立审查模型判定这条命令不应执行。') }
   }
-  // A delegated prompt is evidence, but it is not a direct user's authority.
-  const directUser = typeof event.conversationId === 'string' && event.conversationId
-    && event.conversationId === event.rootConversationId
-  if (verdict?.decision === 'allow' && verdict.risk === 'low' && verdict.authorization === 'clear'
-    && directUser && !needsManualApproval && evidence.every(file => file.unchanged())) {
-    if (!scope && !standaloneReadOnly(args.CommandLine)) {
-      return ask('当前对话没有项目目录，命令可能依赖本地文件或造成副作用，请人工确认。')
+  if (!evidence.every(file => file.unchanged()) || readTargets && !ordinaryRead(args.CommandLine, cwd)) {
+    return reject('目标文件在审查期间发生变化，请检查后重新提交。')
+  }
+  if (verdict?.decision === 'allow' && verdict.risk === 'low' && verdict.authorization === 'clear') {
+    if (!hasVerifiableScope) {
+      return reject('无法在当前目录范围内核实命令的副作用。请使用只读命令，或在相应项目内重新提交。')
     }
     return approve('独立审查模型已放行。')
   }
-  return ask(verdict?.decision === 'ask'
-    ? reviewerReason(verdict, '独立审查模型建议人工确认，请核对操作范围和授权。')
-    : '独立审查未能确认这条命令具备明确授权和可控风险，请人工确认。')
+  const reason = verdict?.decision === 'ask'
+    ? reviewerReason(verdict, '独立审查未能确认操作范围或用户授权。')
+    : '独立审查未能确认这条命令具备明确授权和可控风险。'
+  return retry(reason, !userApproval && hasVerifiableScope)
 }
