@@ -1,0 +1,16 @@
+{
+  "approval-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "^run_command$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./src/hook.js",
+            "timeout": 35
+          }
+        ]
+      }
+    ]
+  }
+}

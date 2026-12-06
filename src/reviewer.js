@@ -1,0 +1,110 @@
+import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const pluginRoot = fileURLToPath(new URL('../', import.meta.url))
+const schema = fileURLToPath(new URL('./review.schema.json', import.meta.url))
+const maxOutput = 1024 * 1024
+const reviewerName = 'approval-guard-reviewer'
+const deniedTools = ['command', 'read_file', 'write_file', 'mcp', 'read_url', 'execute_url', 'download_url']
+
+function officialAgy() {
+  const override = process.env.ANTIGRAVITY_APPROVAL_AGY
+  if (override !== undefined) {
+    if (!isAbsolute(override)) throw new Error('The reviewer executable must be an absolute path')
+    return override
+  }
+  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+    return join(process.env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe')
+  }
+  const candidates = [join(homedir(), '.local', 'bin', 'agy'), '/usr/local/bin/agy', '/opt/homebrew/bin/agy']
+  return candidates.find(existsSync) ?? candidates[0]
+}
+
+export function parseReviewStream(output) {
+  const events = output.trim().split('\n').filter(line => line.trim().startsWith('{')).map(line => JSON.parse(line))
+  const initial = events.filter(event => event.event === 'init')
+  const results = events.filter(event => event.event === 'result')
+  // agy 1.5.25 lists the global tool registry in init even when the selected
+  // agent has a smaller tool list. Check strict mode and actual tool activity.
+  const start = initial[0]?.init
+  if (initial.length !== 1 || start?.agent !== reviewerName || start?.permission_mode !== 'strict'
+    || events.some(event => event.event === 'step_update' && event.step_update?.step_type === 'tool'
+      && event.step_update.tool_name !== 'finish')) {
+    throw new Error('The review did not run in the expected agent configuration')
+  }
+  const result = results[0]?.result
+  const verdict = result?.structured_output
+  if (results.length !== 1 || result?.status !== 'SUCCESS'
+    || !verdict || !['allow', 'ask', 'deny'].includes(verdict.decision)
+    || !['low', 'medium', 'high', 'unknown'].includes(verdict.risk)
+    || !['clear', 'unclear', 'outside'].includes(verdict.authorization)
+    || typeof verdict.reason !== 'string' || !verdict.reason.trim() || verdict.reason.length > 600) {
+    throw new Error('The reviewer did not return a valid decision')
+  }
+  return verdict
+}
+
+export async function reviewWithAgy(request) {
+  const model = process.env.ANTIGRAVITY_APPROVAL_MODEL || 'gemini-4-hydrogen-medium'
+  if (!/^[a-z0-9][a-z0-9_.-]{0,99}$/i.test(model)) throw new Error('Invalid model name')
+  const settings = {
+    modelProvider: '', agentMode: '', toolPermission: 'strict', useG1Credits: false,
+    permissions: { deny: deniedTools.map(tool => tool + '(*)') },
+  }
+  const env = { ...process.env, AGY_ADC_AUTH: 'false' }
+  for (const name of Object.keys(env)) {
+    if (/^(?:GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_GEMINI_BASE_URL|GOOGLE_APPLICATION_CREDENTIALS)$/i.test(name)) {
+      delete env[name]
+    }
+  }
+
+  const args = [
+    '--agent', reviewerName,
+    '--model', model,
+    '--settings', JSON.stringify(settings),
+    '--disable-slash-commands',
+    '--input-format', 'stream-json',
+    '--output-format', 'stream-json',
+    '--json-schema', schema,
+    '--print-timeout', '25s',
+  ]
+  const stdin = JSON.stringify({ event: 'user', message: { content: JSON.stringify(request) } }) + '\n'
+  const output = await new Promise((resolve, reject) => {
+    const child = spawn(officialAgy(), args, {
+      cwd: pluginRoot, env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+    })
+    const chunks = []
+    let size = 0
+    const timeout = setTimeout(() => {
+      child.kill()
+      reject(new Error('Approval reviewer timed out'))
+    }, 29_000)
+    child.stdout.on('data', chunk => {
+      size += chunk.length
+      if (size > maxOutput) {
+        child.kill()
+        reject(new Error('Approval reviewer output exceeded its limit'))
+      } else {
+        chunks.push(chunk)
+      }
+    })
+    child.once('error', error => {
+      clearTimeout(timeout)
+      reject(error)
+    })
+    child.once('close', code => {
+      clearTimeout(timeout)
+      if (code !== 0) reject(new Error('Approval reviewer did not finish successfully'))
+      else resolve(Buffer.concat(chunks).toString('utf8'))
+    })
+    child.stdin.on('error', () => {
+      child.kill()
+      reject(new Error('Could not send approval request'))
+    })
+    child.stdin.end(stdin)
+  })
+  return parseReviewStream(output)
+}

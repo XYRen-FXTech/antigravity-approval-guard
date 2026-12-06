@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "properties": {
+    "decision": { "type": "string", "enum": ["allow", "ask", "deny"] },
+    "risk": { "type": "string", "enum": ["low", "medium", "high", "unknown"] },
+    "authorization": { "type": "string", "enum": ["clear", "unclear", "outside"] },
+    "reason": { "type": "string" }
+  },
+  "required": ["decision", "risk", "authorization", "reason"],
+  "additionalProperties": false
+}

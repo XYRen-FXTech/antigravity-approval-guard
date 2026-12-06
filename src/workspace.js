@@ -1,0 +1,103 @@
+import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs'
+import { extname, isAbsolute, relative, resolve, sep } from 'node:path'
+
+const privateName = /secret|credential|password|passwd|token|^id_(?:rsa|ed25519)|\.(?:pem|key|p12|pfx|kdbx)$/i
+const deviceName = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i
+const textExtension = new Set([
+  '.c', '.cpp', '.cs', '.css', '.go', '.h', '.html', '.java', '.js', '.json', '.jsx',
+  '.md', '.mjs', '.cjs', '.ps1', '.py', '.rb', '.rs', '.sh', '.sql', '.toml', '.ts', '.tsx',
+  '.txt', '.vue', '.xml', '.yaml', '.yml',
+])
+
+export function hasLikelySecret(text) {
+  return /-----BEGIN [^-]*PRIVATE KEY|\b(?:bearer\s+[\w.~+/=-]{12,}|(?:api[_-]?key|access[_-]?token|password|passwd|client[_-]?secret|private[_-]?key)["']?\s*[:=]\s*["']?\S+|(?:gh[pousr]_|github_pat_|sk-(?:proj-)?)[A-Za-z0-9_-]{16,})|--(?:password|token|api-key)(?:\s|=)\S/i.test(text)
+}
+
+function localPath(value) {
+  if (typeof value !== 'string' || !value || /[\u0000-\u001f*?"<>|]/u.test(value)) return false
+  const remainder = sep === '\\' && /^[A-Za-z]:[\\/]/.test(value) ? value.slice(2) : value
+  return !remainder.includes(':') && !/^[\\/]{2}/.test(remainder)
+    && (sep === '\\' || !remainder.includes('\\'))
+}
+
+function safeRelativePart(part) {
+  return !part.startsWith('.') && !/[. ]$/.test(part) && !deviceName.test(part) && !privateName.test(part)
+}
+
+export function scopedPath(root, base, requested) {
+  if (!localPath(root) || !localPath(requested)) return
+  // Reject an explicitly supplied traversal or hidden component before normalization.
+  const operand = requested.replace(/^[A-Za-z]:[\\/]/, '')
+  if (operand.split(/[\\/]/).some(part => part && part !== '.' && !safeRelativePart(part))) return
+  const path = resolve(base, requested)
+  const segments = relative(root, path).split(sep).filter(Boolean)
+  if (!isAbsolute(root) || isAbsolute(relative(root, path)) || segments.some(part => !safeRelativePart(part))) return
+  try {
+    if (relative(root, realpathSync(root)) !== '') return
+    let current = root
+    let info = lstatSync(current)
+    if (!info.isDirectory() || info.isSymbolicLink()) return
+    for (const part of segments) {
+      if (!info.isDirectory()) return
+      current = resolve(current, part)
+      info = lstatSync(current)
+      if (info.isSymbolicLink()) return
+    }
+    if (relative(path, realpathSync(path)) !== '') return
+    return { path, info }
+  } catch {
+    return undefined
+  }
+}
+
+export function workspaceScope(event) {
+  const cwd = event.toolCall.args.Cwd ?? event.cwd
+  if (!localPath(cwd) || !isAbsolute(cwd) || !Array.isArray(event.workspacePaths)) return
+  for (const raw of event.workspacePaths) {
+    if (!localPath(raw) || !isAbsolute(raw)) continue
+    const root = resolve(raw)
+    const remainder = relative(root, resolve(cwd))
+    if (isAbsolute(remainder) || remainder.split(sep)[0] === '..') continue
+    const directory = scopedPath(root, root, remainder || '.')
+    if (directory?.info.isDirectory()) return { root, cwd: directory.path }
+  }
+}
+
+export function textFile(entry, maxBytes) {
+  if (!entry?.info.isFile() || entry.info.nlink !== 1 || entry.info.size > maxBytes) return false
+  return textExtension.has(extname(entry.path).toLowerCase())
+    || /^(?:readme|license|changelog|makefile|dockerfile)$/i.test(entry.path.split(sep).at(-1))
+}
+
+function sameFile(a, b) {
+  return ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].every(key => a[key] === b[key])
+}
+
+export function readEvidence(scope, requested) {
+  const entry = scopedPath(scope.root, scope.cwd, requested)
+  if (!textFile(entry, 8192) || hasLikelySecret(requested)) throw new Error('Unsupported evidence file')
+  const { path, info } = entry
+  const file = openSync(path, 'r')
+  try {
+    if (!sameFile(info, fstatSync(file)) || !sameFile(info, lstatSync(path))) throw new Error('Evidence changed')
+    const bytes = Buffer.alloc(info.size + 1)
+    const read = readSync(file, bytes, 0, bytes.length, 0)
+    if (read !== info.size || !sameFile(info, fstatSync(file))) throw new Error('Evidence changed')
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, read))
+    if (text.includes('\0') || hasLikelySecret(text)) throw new Error('Unsupported evidence contents')
+    return {
+      path: relative(scope.root, path),
+      text,
+      unchanged() {
+        try {
+          const current = scopedPath(scope.root, scope.cwd, requested)
+          return current?.path === path && sameFile(info, current.info)
+        } catch {
+          return false
+        }
+      },
+    }
+  } finally {
+    closeSync(file)
+  }
+}
