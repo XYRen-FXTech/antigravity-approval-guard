@@ -25,7 +25,7 @@ agy plugin install .
 1. 命令和工作目录符合确定性规则时，直接向 Antigravity 返回自动批准。例如 `pwd`、`echo CHECK`、`git rev-parse HEAD` 和工作区内受限的目录列表及文本读取。复合命令、重定向、变量展开和外部路径不走这条路径。
 2. 其余受支持的命令交给独立审查 Agent。只有低风险且授权清楚的请求可以自动放行。缺少证据、授权不清、审查超时或审查拒绝时，插件会阻止命令，并把简体中文理由交回执行 Agent。
 
-审查默认使用 `gemini-4-hydrogen-medium`。可通过环境变量 `ANTIGRAVITY_APPROVAL_MODEL` 改为同一套餐下的模型。CLI 装在其他位置时，用 `ANTIGRAVITY_APPROVAL_AGY` 指定官方可执行文件的绝对路径。环境变量需要对启动桌面版或 CLI 的进程可见。审查进程使用官方账号认证并关闭 AI Credits 超额使用。
+审查默认使用 `gemini-4-hydrogen-medium`。可通过环境变量 `ANTIGRAVITY_APPROVAL_MODEL` 改为同一套餐下的模型。CLI 装在其他位置时，用 `ANTIGRAVITY_APPROVAL_AGY` 指定官方可执行文件的绝对路径。环境变量需要对启动桌面版或 CLI 的进程可见。审查进程使用官方账号认证并关闭 AI Credits 超额使用。审查进程也会跳过 CLI 自动更新检查，避免后台更新器在 Windows 上弹出控制台。
 
 跨项目目录和无项目对话可以审查明确的本地文本文件读取，例如 `Get-Content -LiteralPath`、`cat` 或 `head`。路径必须能按字面解析为普通本地文件。插件会排除隐藏路径、敏感文件名、符号链接、硬链接、通配符和重定向。此类读取只向审查模型提供命令和已核实的路径。明确的公开 HTTPS 查询也可以在无项目对话中放行。
 

@@ -54,7 +54,8 @@ export async function reviewWithAgy(request) {
     modelProvider: '', agentMode: '', toolPermission: 'strict', useG1Credits: false,
     permissions: { deny: deniedTools.map(tool => tool + '(*)') },
   }
-  const env = { ...process.env, AGY_ADC_AUTH: 'false' }
+  // agy's detached updater can open a console of its own on Windows.
+  const env = { ...process.env, AGY_ADC_AUTH: 'false', AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }
   for (const name of Object.keys(env)) {
     if (/^(?:GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_GEMINI_BASE_URL|GOOGLE_APPLICATION_CREDENTIALS)$/i.test(name)) {
       delete env[name]
