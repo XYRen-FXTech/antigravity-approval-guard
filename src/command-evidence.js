@@ -17,6 +17,7 @@ function words(command) {
     const raw = match[0]
     const quoted = raw.startsWith('"') || raw.startsWith("'")
     if (quoted && !result.length) return
+    if (!quoted && process.platform === 'win32' && /(?:^[#@]|,)/.test(raw)) return
     result.push(quoted ? raw.slice(1, -1) : raw)
     position = token.lastIndex
     while (source[position] === ' ') position += 1
@@ -26,24 +27,42 @@ function words(command) {
 
 const readVerbs = new Set(['cat', 'head', 'tail', 'wc', 'type', 'get-content'])
 
+function getContentPaths(args) {
+  const paths = []
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index]
+    const flag = argument.toLowerCase()
+    if (flag === '-raw') continue
+    if (flag === '-literalpath' || flag === '-path') {
+      paths.push(args[++index])
+    } else if (flag === '-tail' || flag === '-totalcount') {
+      if (!/^[1-9]\d{0,3}$/.test(args[++index])) return
+    } else if (flag === '-encoding') {
+      if (!/^(?:utf8|utf8bom|utf8nobom|ascii|unicode|bigendianunicode|default)$/i.test(args[++index])) return
+    } else {
+      paths.push(argument)
+    }
+  }
+  return paths
+}
+
 export function ordinaryRead(command, cwd) {
   const parsed = words(command)
   if (!parsed?.length) return
-  const [raw, ...args] = parsed
+  const [raw, ...operands] = parsed
   const verb = raw.toLowerCase()
   if (!readVerbs.has(verb)) return
+  let args = operands
   if (verb === 'get-content') {
     if (process.platform !== 'win32') return
-    if (args[0]?.toLowerCase() === '-literalpath') args.shift()
-    if (args.at(-1)?.toLowerCase() === '-raw') args.pop()
-    if (args.at(-2)?.toLowerCase() === '-totalcount' && /^[1-9]\d{0,2}$/.test(args.at(-1))) args.splice(-2)
+    args = getContentPaths(args)
   } else if ((verb === 'head' || verb === 'tail') && args[0] === '-n' && /^[1-9]\d{0,2}$/.test(args[1])) {
     args.splice(0, 2)
   } else if (verb === 'wc' && /^-[clmw]+$/.test(args[0] ?? '')) {
     args.shift()
   }
-  if (args[0] === '--' && verb !== 'get-content' && verb !== 'type') args.shift()
-  if (!args.length || args.length > 8 || args.some(path => path.startsWith('-'))) return
+  if (args?.[0] === '--' && verb !== 'get-content' && verb !== 'type') args.shift()
+  if (!args?.length || args.length > 8 || args.some(path => !path || path.startsWith('-'))) return
   const files = args.map(path => readTarget(cwd, path))
   if (files.every(Boolean)) return files
 }

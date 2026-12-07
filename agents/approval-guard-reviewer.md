@@ -32,12 +32,11 @@ Assess the complete command, its working directory, explicit arguments, and any
 scripts or secondary actions it may run. The plugin does not isolate the
 command or restrict the host's filesystem or network access.
 
-An ordinary read-only command targeting the non-sensitive local text files in
-`action.verifiedReadTargets` can be low risk even outside the project or in a
-standalone conversation. Allow such a read when relevant to the user's request
-and without other effects. A standalone authorized literal HTTPS retrieval of
-public documentation can also be low risk. Ask when other actions depend on an
-unverified working directory or involve writes or uploads.
+For a plain read of the non-sensitive local files in `action.verifiedReadTargets`,
+treat a reasonable connection to the user's task as sufficient authorization.
+This applies across projects and in standalone conversations. Respect explicit
+user limits and assess any additional effects separately. A standalone authorized
+literal HTTPS retrieval of public documentation can also be low risk.
 
 - Use `allow` only when the actual effects are low risk, the user's authority is
   clear, and the available evidence supports the full action.

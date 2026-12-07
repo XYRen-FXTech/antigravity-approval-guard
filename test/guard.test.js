@@ -182,6 +182,31 @@ test('standalone and cross-directory reads send verified ordinary paths without 
   }
 })
 
+test('PowerShell can read a related external file with literal options in any order', { skip: process.platform !== 'win32' }, async t => {
+  const { event, root } = fixture(t)
+  const external = join(root, 'neighbor')
+  const project = join(root, 'project')
+  mkdirSync(external)
+  mkdirSync(project)
+  const report = join(external, 'config help.md')
+  writeFileSync(report, 'fixture text\n')
+  event.cwd = external
+  event.workspacePaths = [project]
+  event.lastUserInput = '请了解邻近项目的配置约定。'
+  event.toolCall.args.CommandLine = 'Get-Content -Raw -Encoding UTF8 -Path "config help.md"'
+  const result = await decide(event, async ({ action }) => {
+    assert.deepEqual(action.verifiedReadTargets, [report])
+    assert.equal(action.scope, 'outside-workspace')
+    return approved
+  })
+  assert.equal(result.decision, 'auto_approve')
+  for (const command of ['Get-Content -Path "config help.md" -Encoding unknown',
+    'Get-Content -Path "config help.md" -Stream data', 'Get-Content -Path "*.md"']) {
+    event.toolCall.args.CommandLine = command
+    assert.equal((await decide(event, async () => approved)).decision, 'deny')
+  }
+})
+
 test('different command evidence preserves the same direct user context prefix', async t => {
   const { event, root } = fixture(t)
   const prefixes = []
