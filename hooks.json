@@ -7,7 +7,7 @@
           {
             "type": "command",
             "command": "node ./src/hook.js",
-            "timeout": 35
+            "timeout": 95
           }
         ]
       }

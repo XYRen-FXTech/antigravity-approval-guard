@@ -1,6 +1,7 @@
 import { decide } from './guard.js'
-import { reviewWithAgy } from './reviewer.js'
+import { compactWithAgy, reviewWithAgy } from './reviewer.js'
 import { approvalStore } from './user-authorization.js'
+import { userContext } from './user-context.js'
 
 const chunks = []
 let size = 0
@@ -17,7 +18,7 @@ try {
     approvals.record(event)
     decision = {}
   } else {
-    decision = await decide(event, reviewWithAgy, approvals)
+    decision = await decide(event, reviewWithAgy, approvals, input => userContext(input, compactWithAgy))
   }
 } catch {
   decision = process.argv.includes('--post') ? {}

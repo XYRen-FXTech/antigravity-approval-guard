@@ -10,7 +10,7 @@ const textExtension = new Set([
 ])
 
 export function hasLikelySecret(text) {
-  return /-----BEGIN [^-]*PRIVATE KEY|\b(?:bearer\s+[\w.~+/=-]{12,}|(?:api[_-]?key|access[_-]?token|password|passwd|client[_-]?secret|private[_-]?key)["']?\s*[:=]\s*["']?\S+|(?:gh[pousr]_|github_pat_|sk-(?:proj-)?)[A-Za-z0-9_-]{16,})|--(?:password|token|api-key)(?:\s|=)\S/i.test(text)
+  return /-----BEGIN [^-]*PRIVATE KEY|https?:\/\/[^\/\s"'<>@]+@|\bauthorization\s*[:=]\s*["']?basic\s+\S+|\b(?:bearer\s+[\w.~+/=-]{12,}|(?:api[_-]?key|access[_-]?token|password|passwd|client[_-]?secret|private[_-]?key)["']?\s*[:=]\s*["']?\S+|(?:gh[pousr]_|github_pat_|sk-(?:proj-)?)[A-Za-z0-9_-]{16,})|--(?:password|token|api-key)(?:\s|=)\S/i.test(text)
 }
 
 function localPath(value) {

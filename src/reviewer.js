@@ -5,9 +5,11 @@ import { isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const pluginRoot = fileURLToPath(new URL('../', import.meta.url))
-const schema = fileURLToPath(new URL('./review.schema.json', import.meta.url))
+const reviewSchema = fileURLToPath(new URL('./review.schema.json', import.meta.url))
+const summarySchema = fileURLToPath(new URL('./context-summary.schema.json', import.meta.url))
 const maxOutput = 1024 * 1024
 const reviewerName = 'approval-guard-reviewer'
+const compactorName = 'approval-guard-context-compactor'
 const deniedTools = ['command', 'read_file', 'write_file', 'mcp', 'read_url', 'execute_url', 'download_url']
 
 function officialAgy() {
@@ -23,22 +25,26 @@ function officialAgy() {
   return candidates.find(existsSync) ?? candidates[0]
 }
 
-export function parseReviewStream(output) {
+function structuredOutput(output, agent) {
   const events = output.trim().split('\n').filter(line => line.trim().startsWith('{')).map(line => JSON.parse(line))
   const initial = events.filter(event => event.event === 'init')
   const results = events.filter(event => event.event === 'result')
   // agy 1.5.25 lists the global tool registry in init even when the selected
   // agent has a smaller tool list. Check strict mode and actual tool activity.
   const start = initial[0]?.init
-  if (initial.length !== 1 || start?.agent !== reviewerName || start?.permission_mode !== 'strict'
+  if (initial.length !== 1 || start?.agent !== agent || start?.permission_mode !== 'strict'
     || events.some(event => event.event === 'step_update' && event.step_update?.step_type === 'tool'
       && event.step_update.tool_name !== 'finish')) {
     throw new Error('The review did not run in the expected agent configuration')
   }
   const result = results[0]?.result
-  const verdict = result?.structured_output
-  if (results.length !== 1 || result?.status !== 'SUCCESS'
-    || !verdict || !['allow', 'ask', 'deny'].includes(verdict.decision)
+  if (results.length !== 1 || result?.status !== 'SUCCESS') throw new Error('Approval Guard model call failed')
+  return result.structured_output
+}
+
+export function parseReviewStream(output) {
+  const verdict = structuredOutput(output, reviewerName)
+  if (!verdict || !['allow', 'ask', 'deny'].includes(verdict.decision)
     || !['low', 'medium', 'high', 'unknown'].includes(verdict.risk)
     || !['clear', 'unclear', 'outside'].includes(verdict.authorization)
     || typeof verdict.reason !== 'string' || !verdict.reason.trim() || verdict.reason.length > 600) {
@@ -47,7 +53,7 @@ export function parseReviewStream(output) {
   return verdict
 }
 
-export async function reviewWithAgy(request) {
+async function runAgent(request, agent, schema, timeoutSeconds) {
   const model = process.env.ANTIGRAVITY_APPROVAL_MODEL || 'gemini-4-hydrogen-medium'
   if (!/^[a-z0-9][a-z0-9_.-]{0,99}$/i.test(model)) throw new Error('Invalid model name')
   const settings = {
@@ -63,17 +69,17 @@ export async function reviewWithAgy(request) {
   }
 
   const args = [
-    '--agent', reviewerName,
+    '--agent', agent,
     '--model', model,
     '--settings', JSON.stringify(settings),
     '--disable-slash-commands',
     '--input-format', 'stream-json',
     '--output-format', 'stream-json',
     '--json-schema', schema,
-    '--print-timeout', '25s',
+    '--print-timeout', timeoutSeconds + 's',
   ]
   const stdin = JSON.stringify({ event: 'user', message: { content: JSON.stringify(request) } }) + '\n'
-  const output = await new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     const child = spawn(officialAgy(), args, {
       cwd: pluginRoot, env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
     })
@@ -82,7 +88,7 @@ export async function reviewWithAgy(request) {
     const timeout = setTimeout(() => {
       child.kill()
       reject(new Error('Approval reviewer timed out'))
-    }, 29_000)
+    }, (timeoutSeconds + 4) * 1000)
     child.stdout.on('data', chunk => {
       size += chunk.length
       if (size > maxOutput) {
@@ -107,5 +113,12 @@ export async function reviewWithAgy(request) {
     })
     child.stdin.end(stdin)
   })
-  return parseReviewStream(output)
+}
+
+export async function reviewWithAgy(request) {
+  return parseReviewStream(await runAgent(request, reviewerName, reviewSchema, 25))
+}
+
+export async function compactWithAgy(request) {
+  return structuredOutput(await runAgent(request, compactorName, summarySchema, 55), compactorName)?.summary
 }

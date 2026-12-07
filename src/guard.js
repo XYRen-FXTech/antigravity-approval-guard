@@ -3,6 +3,7 @@ import { invokedScript, ordinaryRead } from './command-evidence.js'
 import { matchFastPath } from './fast-path.js'
 import { standaloneReadOnly } from './standalone.js'
 import { directUser } from './user-authorization.js'
+import { contextLimits, userContext } from './user-context.js'
 import { hasLikelySecret, readEvidence, workspaceScope } from './workspace.js'
 
 const knownArgs = new Set([
@@ -39,7 +40,7 @@ function toolSummary(value) {
   return { summary: value.slice(0, index), files: [...new Set(files)], authorization }
 }
 
-export async function decide(event, review, approvals) {
+export async function decide(event, review, approvals, loadContext = userContext) {
   if (event?.hookEventName !== 'PreToolUse' || event.toolCall?.name !== 'run_command') {
     return { decision: 'allow' }
   }
@@ -61,7 +62,7 @@ export async function decide(event, review, approvals) {
 
   if (!directUser(event)) return reject('该命令来自子会话，无法核实直接用户授权。请由主 Agent 核对后提交。')
   if (typeof event.lastUserInput !== 'string' || !event.lastUserInput.trim()
-    || Buffer.byteLength(event.lastUserInput) > 12_000
+    || Buffer.byteLength(JSON.stringify(event.lastUserInput)) > contextLimits.maximum - 64
     || [event.lastUserInput, JSON.stringify(args), cwd, scope?.root].some(hasLikelySecret)) {
     return reject('授权上下文缺失、过长或可能含敏感信息，请向用户核实需求或缩小命令范围后重试。')
   }
@@ -93,7 +94,7 @@ export async function decide(event, review, approvals) {
       return retry('缺少将要执行的脚本内容。请用 ApprovalGuardFiles 附上该脚本后重试。')
     }
     verdict = await review({
-      userRequest: event.lastUserInput,
+      userContext: await loadContext(event),
       userApproval,
       action: {
         scope: scope ? 'workspace' : standalone ? 'standalone' : 'outside-workspace',

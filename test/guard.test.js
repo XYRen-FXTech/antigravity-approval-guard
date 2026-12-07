@@ -46,7 +46,7 @@ test('a direct request can be approved after independent review of selected file
   }
   const result = await decide(event, async request => {
     assert.equal(request.action.command, 'bash ./check.sh')
-    assert.equal(request.userRequest, event.lastUserInput)
+    assert.deepEqual(request.userContext.messages, [event.lastUserInput])
     assert.equal(request.action.agentSummary, 'Run an inspected script')
     assert.deepEqual(request.action.files, [{ path: 'check.sh', text: 'echo GUARD_TEST_MARKER\n' }])
     return approved
@@ -199,7 +199,7 @@ test('different command evidence preserves the same direct user context prefix',
     })
     assert.equal(result.decision, 'auto_approve')
   }
-  assert.deepEqual(prefixes, Array(2).fill(`{"userRequest":${JSON.stringify(event.lastUserInput)},`))
+  assert.deepEqual(prefixes, Array(2).fill(`{"userContext":${JSON.stringify({ messages: [event.lastUserInput] })},`))
 })
 
 test('oversized script evidence is rejected before any part is sent to the model', async t => {
@@ -220,7 +220,7 @@ test('native answer goes before action evidence and can only be applied once to 
   let reviews = 0
   const review = async request => {
     reviews += 1
-    assert.deepEqual(Object.keys(request), ['userRequest', 'userApproval', 'action'])
+    assert.deepEqual(Object.keys(request), ['userContext', 'userApproval', 'action'])
     assert.deepEqual(request.userApproval, {
       source: 'Antigravity ask_question', scope: 'exact command and working directory', userConfirmed: true,
     })
