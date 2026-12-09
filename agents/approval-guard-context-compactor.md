@@ -24,3 +24,4 @@ A `null` entry represents an unavailable message. Preserve that uncertainty.
 
 Return `{"summary":"..."}` well within `maxSummaryBytes`, counting UTF-8 bytes.
 Use the user's language and keep the summary as short as completeness permits.
+Preserve user intent without copying per-message timestamps.

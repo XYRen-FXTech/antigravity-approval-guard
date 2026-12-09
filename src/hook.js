@@ -1,3 +1,4 @@
+import { recordAsk } from './agent-context.js'
 import { decide } from './guard.js'
 import { compactWithAgy, reviewWithAgy } from './reviewer.js'
 import { approvalStore } from './user-authorization.js'
@@ -15,6 +16,7 @@ try {
   const event = JSON.parse(Buffer.concat(chunks).toString('utf8'))
   const approvals = approvalStore()
   if (event.hookEventName === 'PostToolUse') {
+    recordAsk(event)
     approvals.record(event)
     decision = {}
   } else {

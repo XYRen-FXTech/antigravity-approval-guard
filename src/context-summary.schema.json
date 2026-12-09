@@ -1,7 +1,7 @@
 {
   "type": "object",
   "properties": {
-    "summary": { "type": "string", "minLength": 1, "maxLength": 20480 }
+    "summary": { "type": "string", "minLength": 1, "maxLength": 10240 }
   },
   "required": ["summary"],
   "additionalProperties": false

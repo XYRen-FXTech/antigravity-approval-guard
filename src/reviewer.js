@@ -44,10 +44,9 @@ function structuredOutput(output, agent) {
 
 export function parseReviewStream(output) {
   const verdict = structuredOutput(output, reviewerName)
-  if (!verdict || !['allow', 'ask', 'deny'].includes(verdict.decision)
-    || !['low', 'medium', 'high', 'unknown'].includes(verdict.risk)
-    || !['clear', 'unclear', 'outside'].includes(verdict.authorization)
-    || typeof verdict.reason !== 'string' || !verdict.reason.trim() || verdict.reason.length > 600) {
+  if (!verdict || typeof verdict.allow !== 'boolean'
+    || (verdict.reason !== undefined && (typeof verdict.reason !== 'string' || verdict.reason.length > 600))
+    || (!verdict.allow && !verdict.reason?.trim())) {
     throw new Error('The reviewer did not return a valid decision')
   }
   return verdict

@@ -7,7 +7,7 @@ import { decide } from '../src/guard.js'
 import { parseReviewStream } from '../src/reviewer.js'
 import { approvalStore } from '../src/user-authorization.js'
 
-const approved = { decision: 'allow', risk: 'low', authorization: 'clear', reason: 'Explicit read-only request.' }
+const approved = { allow: true }
 
 function fixture(t) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'agy-approval-guard-')))
@@ -27,7 +27,7 @@ function fixture(t) {
 test('the exact fast path skips the reviewer, and shell extensions do not', async t => {
   const { event } = fixture(t)
   let reviews = 0
-  const review = async () => { reviews += 1; return { decision: 'ask' } }
+  const review = async () => { reviews += 1; return { allow: false, reason: '需要核实命令。' } }
   assert.equal((await decide(event, review)).decision, 'auto_approve')
   assert.equal(reviews, 0)
   for (const command of ['echo GUARD_TEST_MARKER | more', 'echo GUARD_TEST_MARKER\nwhoami', 'echo $(whoami)']) {
@@ -45,10 +45,11 @@ test('a direct request can be approved after independent review of selected file
     toolSummary: 'Run an inspected script | ApprovalGuardFiles: ["check.sh"]',
   }
   const result = await decide(event, async request => {
-    assert.equal(request.action.command, 'bash ./check.sh')
-    assert.deepEqual(request.userContext.messages, [event.lastUserInput])
-    assert.equal(request.action.agentSummary, 'Run an inspected script')
-    assert.deepEqual(request.action.files, [{ path: 'check.sh', text: 'echo GUARD_TEST_MARKER\n' }])
+    assert.equal(request.agentContext.action.command, 'bash ./check.sh')
+    assert(Number.isFinite(Date.parse(request.agentContext.action.timestamp)))
+    assert.deepEqual(request.userContext.messages, [{ timestamp: null, text: event.lastUserInput }])
+    assert.equal(request.agentContext.action.intent, 'Run an inspected script')
+    assert.deepEqual(request.agentContext.action.files, [{ path: 'check.sh', text: 'echo GUARD_TEST_MARKER\n' }])
     return approved
   })
   assert.equal(result.decision, 'auto_approve')
@@ -91,9 +92,9 @@ test('delegation, escalation and invalid model results do not auto-approve', asy
   event.toolCall.args.BypassSandbox = true
   assert.equal((await decide(event, review)).decision, 'deny')
   event.toolCall.args.BypassSandbox = false
-  assert.equal((await decide(event, async () => ({ ...approved, risk: 'unknown' }))).decision, 'deny')
+  assert.equal((await decide(event, async () => ({ reason: 'missing decision' }))).decision, 'deny')
   assert.equal((await decide(event, async () => { throw new Error('timed out') })).decision, 'deny')
-  assert.equal((await decide(event, async () => ({ decision: 'deny' }))).decision, 'deny')
+  assert.equal((await decide(event, async () => ({ allow: false, reason: '请求不在权限范围内。' }))).decision, 'deny')
 })
 
 test('accepts a structured verdict from the strict reviewer and rejects side-effect tools', () => {
@@ -113,9 +114,9 @@ test('a standalone public documentation retrieval can pass independent review', 
   event.lastUserInput = '请查阅公开的 Antigravity 模型说明。'
   event.toolCall.args.CommandLine = 'curl.exe -sL https://antigravity.google/docs/models.md'
   const result = await decide(event, async request => {
-    assert.equal(request.action.scope, 'standalone')
-    assert.equal(request.action.workspace, null)
-    assert.deepEqual(request.action.files, [])
+    assert.equal(request.agentContext.action.scope, 'standalone')
+    assert.equal(request.agentContext.action.workspace, null)
+    assert.deepEqual(request.agentContext.action.files, [])
     return { ...approved, reason: '用户明确要求获取公开的模型说明。' }
   })
   assert.equal(result.decision, 'auto_approve')
@@ -146,10 +147,10 @@ test('show the reviewer’s Chinese reason and use a Chinese fallback on missing
   const { event } = fixture(t)
   event.toolCall.args.CommandLine = 'whoami'
   const reason = '需要确认此操作是否可以读取当前账号信息。'
-  const result = await decide(event, async () => ({ decision: 'ask', reason }))
+  const result = await decide(event, async () => ({ allow: false, reason }))
   assert.equal(result.decision, 'deny')
   assert(result.reason.includes(reason))
-  const fallback = await decide(event, async () => ({ decision: 'ask', reason: '密钥 password=do-not-display' }))
+  const fallback = await decide(event, async () => ({ allow: false, reason: '密钥 password=do-not-display' }))
   assert(!fallback.reason.includes('do-not-display'))
   assert(/\p{Script=Han}/u.test(fallback.reason))
 })
@@ -163,8 +164,8 @@ test('standalone and cross-directory reads send verified ordinary paths without 
   event.cwd = project
   event.workspacePaths = [project]
   const review = async request => {
-    assert.deepEqual(request.action.verifiedReadTargets, [report])
-    assert.deepEqual(request.action.files, [])
+    assert.deepEqual(request.agentContext.action.verifiedReadTargets, [report])
+    assert.deepEqual(request.agentContext.action.files, [])
     return approved
   }
   event.toolCall.args.CommandLine = 'cat "../separate report.txt"'
@@ -194,7 +195,7 @@ test('PowerShell can read a related external file with literal options in any or
   event.workspacePaths = [project]
   event.lastUserInput = '请了解邻近项目的配置约定。'
   event.toolCall.args.CommandLine = 'Get-Content -Raw -Encoding UTF8 -Path "config help.md"'
-  const result = await decide(event, async ({ action }) => {
+  const result = await decide(event, async ({ agentContext: { action } }) => {
     assert.deepEqual(action.verifiedReadTargets, [report])
     assert.equal(action.scope, 'outside-workspace')
     return approved
@@ -219,12 +220,13 @@ test('different command evidence preserves the same direct user context prefix',
     const result = await decide(event, async request => {
       const serialized = JSON.stringify(request)
       prefixes.push(serialized.slice(0, serialized.indexOf('"action":')))
-      assert.equal(request.action.files[0].path, name)
+      assert.equal(request.agentContext.action.files[0].path, name)
       return approved
     })
     assert.equal(result.decision, 'auto_approve')
   }
-  assert.deepEqual(prefixes, Array(2).fill(`{"userContext":${JSON.stringify({ messages: [event.lastUserInput] })},`))
+  assert.equal(prefixes[0], prefixes[1])
+  assert(prefixes[0].startsWith(`{"userContext":${JSON.stringify({ messages: [{ timestamp: null, text: event.lastUserInput }] })},`))
 })
 
 test('oversized script evidence is rejected before any part is sent to the model', async t => {
@@ -237,7 +239,7 @@ test('oversized script evidence is rejected before any part is sent to the model
   assert.equal(called, false)
 })
 
-test('native answer goes before action evidence and can only be applied once to the exact request', async t => {
+test('a verified answer is matched automatically and consumed only on approval', async t => {
   const { event, root } = fixture(t)
   const approvals = approvalStore(join(root, 'answers'))
   const originalCommand = 'bash ./check.sh'
@@ -245,13 +247,13 @@ test('native answer goes before action evidence and can only be applied once to 
   let reviews = 0
   const review = async request => {
     reviews += 1
-    assert.deepEqual(Object.keys(request), ['userContext', 'userApproval', 'action'])
-    assert.deepEqual(request.userApproval, {
+    assert.deepEqual(Object.keys(request), ['userContext', 'agentContext'])
+    assert.deepEqual(request.agentContext.userApproval, {
       source: 'Antigravity ask_question', scope: 'exact command and working directory', userConfirmed: true,
     })
-    assert.equal(request.action.scriptEvidence, 'missing')
-    assert.equal(request.action.agentSummary, 'Check')
-    assert.deepEqual(request.action.files, [])
+    assert.equal(request.agentContext.action.scriptEvidence, 'missing')
+    assert.equal(request.agentContext.action.intent, 'Check')
+    assert.deepEqual(request.agentContext.action.files, [])
     return approved
   }
   const missing = await decide(event, review, approvals)
@@ -282,7 +284,18 @@ test('native answer goes before action evidence and can only be applied once to 
   event.toolCall.args.CommandLine = originalCommand
   assert.equal((await decide({ ...event, cwd: join(root, 'other') }, review, approvals)).decision, 'deny')
   assert.equal(reviews, 0)
-  assert.equal((await decide(event, review, approvals)).decision, 'auto_approve')
+  event.toolCall.args.toolSummary = 'Check'
+  assert.equal((await decide(event, async () => { throw new Error('review unavailable') }, approvals)).decision, 'deny')
+  assert(approvals.verify(event, id))
+  assert.equal((await decide(event, async () => ({ allow: false, reason: '脚本证据仍缺失。' }), approvals)).decision, 'deny')
+  const replies = await Promise.all([decide(event, review, approvals), decide(event, review, approvals)])
+  assert.deepEqual(replies.map(reply => reply.decision).sort(), ['auto_approve', 'deny'])
   assert.equal((await decide(event, review, approvals)).decision, 'deny')
-  assert.equal(reviews, 1)
+  assert.equal(reviews, 2)
+})
+
+test('a model can approve a scoped command with only its allow field', async t => {
+  const { event } = fixture(t)
+  event.toolCall.args.CommandLine = 'git push origin main'
+  assert.equal((await decide(event, async () => ({ allow: true }))).decision, 'auto_approve')
 })

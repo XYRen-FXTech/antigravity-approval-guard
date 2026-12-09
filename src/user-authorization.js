@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { hasLikelySecret } from './workspace.js'
@@ -38,6 +38,16 @@ export function approvalStore(root = join(process.env.PLUGIN_DATA || join(homedi
     }
   }
 
+  function verified(event, id) {
+    if (!directUser(event) || !idPattern.test(id ?? '')) return false
+    const request = read(id, 'request')
+    const answer = read(id, 'answer')
+    return Boolean(request && answer?.approved === true && request.expiresAt >= Date.now()
+      && request.conversation === event.conversationId && request.scope === fingerprint(event)
+      && !(Number.isSafeInteger(answer.step) && Number.isSafeInteger(event.stepIdx) && answer.step >= event.stepIdx)
+      && !existsSync(file(id, 'used')))
+  }
+
   return {
     request(event, reason) {
       const command = event.toolCall?.args?.CommandLine
@@ -62,7 +72,7 @@ export function approvalStore(root = join(process.env.PLUGIN_DATA || join(homedi
         return ''
       }
       return '也可以用原生 ask_question 原样提出这个单选问题 ' + JSON.stringify(question)
-        + '，选项为“' + positive + '”和“' + negative + '”。只有用户同意时才重试，并在 toolSummary 末尾加入“ | ApprovalGuardAuthorization: ' + id + '”。'
+        + '，选项为“' + positive + '”和“' + negative + '”。用户同意后可原样重试这条命令。'
     },
 
     record(event) {
@@ -80,24 +90,47 @@ export function approvalStore(root = join(process.env.PLUGIN_DATA || join(homedi
       const answer = /^Created At: [^\r\n]+\r?\nCompleted At: [^\r\n]+\r?\nA1: ([^\r\n]+)\r?\n?$/.exec(event.result)?.[1]
       if (answer !== positive && answer !== negative) return
       try {
-        writeFileSync(file(id, 'answer'), JSON.stringify({ approved: answer === positive }), { flag: 'wx', mode: 0o600 })
+        writeFileSync(file(id, 'answer'), JSON.stringify({ approved: answer === positive,
+          answeredAt: Date.now(), step: event.stepIdx }), { flag: 'wx', mode: 0o600 })
       } catch {
         // This question already has a recorded response.
       }
     },
 
-    take(event, id) {
-      if (!directUser(event) || !idPattern.test(id ?? '')) return
-      const request = read(id, 'request')
-      const answer = read(id, 'answer')
-      if (!request || answer?.approved !== true || request.expiresAt < Date.now()
-        || request.conversation !== event.conversationId || request.scope !== fingerprint(event)) return
+    verify(event, id) {
+      if (verified(event, id)) {
+        return { source: 'Antigravity ask_question', scope: 'exact command and working directory', userConfirmed: true }
+      }
+    },
+
+    find(event) {
+      if (!directUser(event)) return
+      try {
+        const scope = fingerprint(event)
+        let latest
+        for (const name of readdirSync(root)) {
+          const id = /^(AGY-[a-f0-9]{24})\.answer\.json$/.exec(name)?.[1]
+          if (!id) continue
+          const request = read(id, 'request')
+          if (!request || request.scope !== scope || request.expiresAt < Date.now()) continue
+          const answer = read(id, 'answer')
+          if (!answer) continue
+          if (Number.isSafeInteger(answer.step) && Number.isSafeInteger(event.stepIdx) && answer.step >= event.stepIdx) continue
+          const at = answer.answeredAt ?? statSync(file(id, 'answer')).mtimeMs
+          if (!latest || at > latest.at || (at === latest.at && answer.approved === false)) latest = { id, at }
+        }
+        if (latest && verified(event, latest.id)) return latest.id
+      } catch {}
+    },
+
+    consume(event, id) {
+      if (!verified(event, id)) return false
       try {
         writeFileSync(file(id, 'used'), '', { flag: 'wx', mode: 0o600 })
-        return { source: 'Antigravity ask_question', scope: 'exact command and working directory', userConfirmed: true }
+        return true
       } catch {
         // Concurrent retries cannot reuse an answer.
-        return undefined
+        return false
       }
     },
   }
