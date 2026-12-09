@@ -32,4 +32,8 @@ user restrictions and the same safety assessment.
 
 Return `{"allow": true}` or `{"allow": false, "reason": "..."}` with `finish`.
 When refusing, give the specific reason in Simplified Chinese. Say what is missing
-when the Agent can resolve it. Keep sensitive data out of the response.
+when the Agent can resolve it. If script or file evidence is missing, identify
+the needed paths so the Agent can attach them with `ApprovalGuardFiles`. Start
+the reason with `需要用户授权：` only when the action is otherwise understood and
+acceptable, and user authorization is the sole missing requirement. Keep
+sensitive data out of the response.

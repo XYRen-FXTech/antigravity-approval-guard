@@ -13,6 +13,7 @@ const knownArgs = new Set([
 ])
 const reject = reason => ({ decision: 'deny', reason: 'Approval Guard · ' + reason })
 const approve = reason => ({ decision: 'auto_approve', reason: 'Approval Guard · ' + reason })
+const authorizationRequired = '需要用户授权：'
 
 function reviewerReason(verdict, fallback) {
   const reason = verdict?.reason
@@ -75,11 +76,6 @@ export async function decide(event, review, approvals, loadContext = userContext
   if (requiresNativePermission) return reject('此命令请求沙箱外执行、持久运行或复用终端，请改成普通前台命令。')
 
   const hasVerifiableScope = Boolean(scope || readTargets || standaloneReadOnly(args.CommandLine))
-  const retry = (reason, allowQuestion = hasVerifiableScope) => {
-    const question = allowQuestion ? approvals?.request(event, reason) : ''
-    return reject(reason + (question ? ' ' + question : ' 请补齐上下文或修改命令后重试。'))
-  }
-
   let evidence
   let authorization
   let userApproval
@@ -90,12 +86,12 @@ export async function decide(event, review, approvals, loadContext = userContext
     if (!scope && files.length) return reject('当前命令没有可核实的项目目录，无法收集附带文件证据。普通只读命令可直接指定本地文件。')
     evidence = files.map(file => readEvidence(scope, file))
     userApproval = authorization ? approvals?.verify(event, authorization) : undefined
-    if (authorization && !userApproval) return retry('未能核实这次重试附带的用户授权。', false)
+    if (authorization && !userApproval) return reject('未能核实这次重试附带的用户授权，请核对后重新提交。')
     const script = invokedScript(args.CommandLine)
     const inspected = script && scope
       && evidence.some(file => relative(resolve(scope.cwd, script), resolve(scope.root, file.path)) === '')
-    if (script && !inspected && !userApproval) {
-      return retry('缺少将要执行的脚本内容。请用 ApprovalGuardFiles 附上该脚本后重试。')
+    if (script && !inspected) {
+      return reject(`缺少将要执行的脚本内容。请把 ${JSON.stringify(script)} 加入 toolSummary 的 ApprovalGuardFiles，再原样重试。`)
     }
     const [user, history] = await Promise.all([loadContext(event), agentHistory(event)])
     verdict = await review({ userContext: user, agentContext: { history, userApproval, action: {
@@ -107,7 +103,7 @@ export async function decide(event, review, approvals, loadContext = userContext
       toolArguments: { ...args, CommandLine: undefined, Cwd: undefined, toolSummary: undefined },
       intent: summary,
       verifiedReadTargets: readTargets ?? [],
-      scriptEvidence: script ? (inspected ? 'provided' : 'missing') : undefined,
+      scriptEvidence: inspected ? 'provided' : undefined,
       files: evidence.map(({ path, text }) => ({ path, text })),
     } } })
   } catch {
@@ -127,5 +123,10 @@ export async function decide(event, review, approvals, loadContext = userContext
     return approve('独立审查模型已放行。')
   }
   const reason = reviewerReason(verdict, '独立审查未同意执行这条命令。')
-  return retry(reason, !userApproval && hasVerifiableScope)
+  // The reason marks that user authorization is the sole remaining blocker.
+  if (!userApproval && hasVerifiableScope && reason.startsWith(authorizationRequired)) {
+    const question = approvals?.request(event, reason.slice(authorizationRequired.length).trim())
+    if (question) return reject(reason + ' ' + question)
+  }
+  return reject(reason)
 }
