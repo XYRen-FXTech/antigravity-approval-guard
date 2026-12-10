@@ -65,7 +65,7 @@ export function workspaceScope(event) {
   }
 }
 
-export function textFile(entry, maxBytes) {
+export function textFile(entry, maxBytes = Infinity) {
   if (!entry?.info.isFile() || entry.info.nlink !== 1 || entry.info.size > maxBytes) return false
   return textExtension.has(extname(entry.path).toLowerCase())
     || /^(?:readme|license|changelog|makefile|dockerfile)$/i.test(entry.path.split(sep).at(-1))
@@ -102,10 +102,13 @@ function sameFile(a, b) {
   return ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].every(key => a[key] === b[key])
 }
 
-export function readEvidence(cwd, requested) {
+export class EvidenceSizeError extends Error {}
+
+export function readEvidence(cwd, requested, remainingBytes) {
   const entry = localFileEntry(cwd, requested, true)
-  if (!textFile(entry, 8192) || hasLikelySecret(requested)) throw new Error('Unsupported evidence file')
+  if (!textFile(entry) || hasLikelySecret(requested)) throw new Error('Unsupported evidence file')
   const { path, info } = entry
+  if (info.size > remainingBytes) throw new EvidenceSizeError('Attached files exceed the evidence budget')
   const file = openSync(path, 'r')
   try {
     if (!sameFile(info, fstatSync(file)) || !sameFile(info, lstatSync(path))) throw new Error('Evidence changed')
@@ -117,6 +120,7 @@ export function readEvidence(cwd, requested) {
     return {
       path,
       text,
+      size: read,
       unchanged() {
         try {
           const current = localFileEntry(cwd, requested, true)

@@ -35,9 +35,11 @@ Allow an action only when its full effects are understood, its risk is acceptabl
 and the user authorized it. Relevance to the user's task is enough for a plain,
 non-sensitive read in `verifiedReadTargets`, including across projects. Refuse
 unsafe effects and unresolved scope, missing evidence or missing authorization.
-Use the attached files' absolute paths and contents to establish which files the
-complete command will use. Check the working directory when relevant and refuse if
-a script or dependency needed to assess the effects is absent or ambiguous.
+Use the absolute paths in `agentContext.action.files`. Each `block` label names
+the matching raw file contents between its opening and closing tags after the
+JSON. Use these blocks to establish which files the complete command will use.
+Check the working directory when relevant and refuse if a needed script or
+dependency is missing, incomplete or ambiguous.
 
 Return `{"allow": true}` or `{"allow": false, "reason": "..."}` with `finish`.
 When refusing, give the specific reason in concise Simplified Chinese. If script

@@ -6,7 +6,7 @@ import { timestamp, transcriptEntries, transcriptPath } from './transcript.js'
 import { directUser } from './user-authorization.js'
 import { hasLikelySecret } from './workspace.js'
 
-export const agentLimits = { maximum: 200 * 1024, retained: 50 * 1024 }
+export const agentLimits = { maximum: 120 * 1024, retained: 50 * 1024 }
 const bytes = value => Buffer.byteLength(JSON.stringify(value))
 const metadataKeys = new Set(['path', 'paths', 'cwd', 'startline', 'endline', 'workspace', 'directory', 'directories', 'action', 'url', 'uri', 'query'])
 const completionTime = /^Completed At: ([^\r\n]+)/m

@@ -2,10 +2,11 @@ import { agentHistory } from './agent-context.js'
 import { ordinaryRead } from './command-evidence.js'
 import { resolveDelegation } from './delegation.js'
 import { matchFastPath } from './fast-path.js'
+import { reviewInput } from './reviewer.js'
 import { standaloneReadOnly } from './standalone.js'
 import { directUser } from './user-authorization.js'
 import { contextLimits, userContext } from './user-context.js'
-import { hasLikelySecret, readEvidence, workspaceScope } from './workspace.js'
+import { EvidenceSizeError, hasLikelySecret, readEvidence, workspaceScope } from './workspace.js'
 
 const knownArgs = new Set([
   'CommandLine', 'Cwd', 'WaitMsBeforeAsync', 'toolSummary', 'IsDaemon',
@@ -14,6 +15,10 @@ const knownArgs = new Set([
 const reject = reason => ({ decision: 'deny', reason: 'Approval Guard · ' + reason })
 const approve = reason => ({ decision: 'auto_approve', reason: 'Approval Guard · ' + reason })
 const filesMarker = ' | ApprovalGuardFiles: '
+const evidenceLimit = 75 * 1024
+// The CLI clips long individual turns before sending them to the model.
+const reviewLimit = 176 * 1024
+const jsonBytes = value => Buffer.byteLength(JSON.stringify(value))
 
 function reviewerReason(verdict, fallback) {
   const reason = verdict?.reason
@@ -36,6 +41,33 @@ function toolSummary(value) {
     throw new Error('Invalid evidence list')
   }
   return { summary: value.slice(0, index), files: [...new Set(files)] }
+}
+
+function recentWithin(entries, budget) {
+  let first = entries.length
+  while (first > 0) {
+    const length = jsonBytes(entries[first - 1]) + (first === entries.length ? 0 : 1)
+    if (length > budget) break
+    first -= 1
+    budget -= length
+  }
+  return entries.slice(first)
+}
+
+function fitReviewHistory(request) {
+  let size = Buffer.byteLength(reviewInput(request))
+  if (size <= reviewLimit) return true
+  const { history, delegation } = request.agentContext
+  size -= jsonBytes(history) - 2 // Keep the array brackets in the base size.
+  if (size > reviewLimit && delegation?.rootAnswers.length) {
+    size -= jsonBytes(delegation.rootAnswers) - 2
+    if (size > reviewLimit) return false
+    delegation.rootAnswers = recentWithin(delegation.rootAnswers, reviewLimit - size)
+    size += jsonBytes(delegation.rootAnswers) - 2
+  }
+  if (size > reviewLimit) return false
+  request.agentContext.history = recentWithin(history, reviewLimit - size)
+  return true
 }
 
 export async function decide(event, review, loadContext = userContext, loadHistory = agentHistory, loadDelegation = resolveDelegation) {
@@ -80,13 +112,15 @@ export async function decide(event, review, loadContext = userContext, loadHisto
     if (!scope && !standalone && !readTargets && !files.length) {
       return reject('当前工作目录无法核实为项目内目录。请修正工作路径，或附上与命令有关的文件。')
     }
-    evidence = files.map(file => readEvidence(cwd, file))
+    let remaining = evidenceLimit
+    evidence = files.map(file => {
+      const item = readEvidence(cwd, file, remaining)
+      remaining -= item.size
+      return item
+    })
     const [user, history] = await Promise.all([loadContext(delegation?.authorityEvent ?? event), loadHistory(event)])
-    if (delegation && !user.messages.some(message => typeof message.text === 'string') && !delegation.answers.length) {
-      return reject('无法核实根会话的用户授权。请主 Agent 向用户确认。')
-    }
     const delegatedContext = delegation && { chain: delegation.chain, rootAnswers: delegation.answers }
-    verdict = await review({ userContext: user, agentContext: { delegation: delegatedContext, history, action: {
+    const request = { userContext: user, agentContext: { delegation: delegatedContext, history, action: {
       timestamp: attemptedAt,
       scope: scope ? 'workspace' : standalone ? 'standalone' : 'outside-workspace',
       workspace: scope?.root ?? null,
@@ -96,8 +130,16 @@ export async function decide(event, review, loadContext = userContext, loadHisto
       intent: summary,
       verifiedReadTargets: readTargets ?? [],
       files: evidence.map(({ path, text }) => ({ path, text })),
-    } } })
-  } catch {
+    } } }
+    if (!fitReviewHistory(request)) return reject('审查上下文超过 176 KiB。请减少与命令无关的附件后重试。')
+    if (delegatedContext && !user.messages.some(message => typeof message.text === 'string') && !delegatedContext.rootAnswers.length) {
+      return reject('无法核实根会话的用户授权。请主 Agent 向用户确认。')
+    }
+    verdict = await review(request)
+  } catch (error) {
+    if (error instanceof EvidenceSizeError) {
+      return reject('附带文件合计超过 75 KiB。请仅附上与本次命令有关的完整文件后重试。')
+    }
     return reject('未能核实审查结果或附带的文件证据，请检查并补齐与本次命令有关的普通文本文件后重试。')
   }
 

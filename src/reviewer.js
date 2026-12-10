@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
@@ -52,7 +53,21 @@ export function parseReviewStream(output) {
   return verdict
 }
 
-async function runAgent(request, agent, schema, timeoutSeconds) {
+export function reviewInput(request) {
+  const { agentContext } = request
+  const { action } = agentContext
+  if (!action.files.length) return JSON.stringify(request)
+
+  const digest = createHash('sha256')
+  for (const { text } of action.files) digest.update(text)
+  const prefix = 'APPROVAL_GUARD_FILE_' + digest.digest('hex').slice(0, 16)
+  const files = action.files.map(({ path }, index) => ({ path, block: `${prefix}_${index + 1}` }))
+  const header = JSON.stringify({ ...request, agentContext: { ...agentContext, action: { ...action, files } } })
+  const blocks = action.files.map(({ text }, index) => `<${files[index].block}>\n${text}\n</${files[index].block}>`)
+  return [header, ...blocks].join('\n')
+}
+
+async function runAgent(content, agent, schema, timeoutSeconds) {
   const model = process.env.ANTIGRAVITY_APPROVAL_MODEL || 'gemini-4-hydrogen-medium'
   if (!/^[a-z0-9][a-z0-9_.-]{0,99}$/i.test(model)) throw new Error('Invalid model name')
   const settings = {
@@ -77,7 +92,7 @@ async function runAgent(request, agent, schema, timeoutSeconds) {
     '--json-schema', schema,
     '--print-timeout', timeoutSeconds + 's',
   ]
-  const stdin = JSON.stringify({ event: 'user', message: { content: JSON.stringify(request) } }) + '\n'
+  const stdin = JSON.stringify({ event: 'user', message: { content } }) + '\n'
   return new Promise((resolve, reject) => {
     const child = spawn(officialAgy(), args, {
       cwd: pluginRoot, env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
@@ -115,9 +130,9 @@ async function runAgent(request, agent, schema, timeoutSeconds) {
 }
 
 export async function reviewWithAgy(request) {
-  return parseReviewStream(await runAgent(request, reviewerName, reviewSchema, 25))
+  return parseReviewStream(await runAgent(reviewInput(request), reviewerName, reviewSchema, 25))
 }
 
 export async function compactWithAgy(request) {
-  return structuredOutput(await runAgent(request, compactorName, summarySchema, 55), compactorName)?.summary
+  return structuredOutput(await runAgent(JSON.stringify(request), compactorName, summarySchema, 55), compactorName)?.summary
 }

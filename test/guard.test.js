@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { agentHistory, recordAsk } from '../src/agent-context.js'
 import { decide } from '../src/guard.js'
-import { parseReviewStream } from '../src/reviewer.js'
+import { parseReviewStream, reviewInput } from '../src/reviewer.js'
 
 const approved = { allow: true }
 
@@ -242,14 +242,62 @@ test('different command evidence preserves the same direct user context prefix',
   assert(prefixes[0].startsWith(`{"userContext":${JSON.stringify({ messages: [{ timestamp: null, text: event.lastUserInput }] })},`))
 })
 
-test('oversized script evidence is rejected before any part is sent to the model', async t => {
+test('a single file can use the complete attachment budget and reaches the model intact', async t => {
   const { event, root } = fixture(t)
-  writeFileSync(join(root, 'large.sh'), 'a'.repeat(8193))
+  const script = '#'.repeat(75 * 1024)
+  writeFileSync(join(root, 'large.sh'), script)
   event.toolCall.args = { CommandLine: 'bash ./large.sh', toolSummary: 'Run | ApprovalGuardFiles: ["large.sh"]' }
-  let called = false
-  const result = await decide(event, async () => { called = true; return approved })
+  const result = await decide(event, async ({ agentContext: { action } }) => {
+    assert.equal(action.files[0].text, script)
+    return approved
+  })
+  assert.equal(result.decision, 'auto_approve')
+})
+
+test('attachment limits count combined UTF-8 bytes and deny any overflow before review', async t => {
+  const { event, root } = fixture(t)
+  const note = '界'.repeat(16 * 1024)
+  const script = '#'.repeat(27 * 1024)
+  writeFileSync(join(root, 'notes.txt'), note)
+  writeFileSync(join(root, 'large.sh'), script)
+  event.toolCall.args = { CommandLine: 'bash ./large.sh', toolSummary: 'Run | ApprovalGuardFiles: ["notes.txt","large.sh"]' }
+  const boundary = await decide(event, async ({ agentContext: { action } }) => {
+    assert.deepEqual(action.files.map(file => file.text), [note, script])
+    return approved
+  })
+  assert.equal(boundary.decision, 'auto_approve')
+  writeFileSync(join(root, 'large.sh'), script + '\n')
+  let reviewed = false
+  const result = await decide(event, async () => { reviewed = true; return approved })
   assert.equal(result.decision, 'deny')
-  assert.equal(called, false)
+  assert.match(result.reason, /合计超过 75 KiB/)
+  assert.equal(reviewed, false)
+})
+
+test('the serialized review budget drops old execution history before touching authorization or attachments', async t => {
+  const { event, root } = fixture(t)
+  const text = '\u001b'.repeat(54 * 1024) + 'text'.repeat(21 * 256)
+  writeFileSync(join(root, 'fixture.txt'), text)
+  event.toolCall.args = { CommandLine: 'whoami', toolSummary: 'Check | ApprovalGuardFiles: ["fixture.txt"]' }
+  const user = { messages: [{ text: 'x'.repeat(45 * 1024) }] }
+  const latest = { tool: 'ask_question', source: 'native', answered: true, result: 'Confirm test' }
+  const history = Array.from({ length: 11 }, (_, index) => ({ summary: `${index}:`.padEnd(10 * 1024, 'x') })).concat(latest)
+  const result = await decide(event, async request => {
+    const input = reviewInput(request)
+    assert(Buffer.byteLength(input) <= 176 * 1024)
+    const header = JSON.parse(input.slice(0, input.indexOf('\n')))
+    const [{ path, block }] = header.agentContext.action.files
+    assert.equal(path, join(root, 'fixture.txt'))
+    assert(input.endsWith(`<${block}>\n${text}\n</${block}>`))
+    assert.deepEqual(request.userContext, user)
+    assert.equal(request.agentContext.action.files[0].text, text)
+    const recent = request.agentContext.history
+    assert(recent.length < history.length)
+    assert.equal(recent.at(-1), latest)
+    assert.deepEqual(recent, history.slice(-recent.length))
+    return approved
+  }, async () => user, async () => history)
+  assert.equal(result.decision, 'auto_approve')
 })
 
 test('a native answer reaches the reviewer in execution history without a receipt', async t => {

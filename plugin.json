@@ -3,5 +3,5 @@
   "name": "antigravity-approval-guard",
   "displayName": "Approval Guard",
   "description": "Review terminal commands with local rules, an independent Antigravity reviewer, and native user answers.",
-  "version": "0.5.2"
+  "version": "0.5.3"
 }

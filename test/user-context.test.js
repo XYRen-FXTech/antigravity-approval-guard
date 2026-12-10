@@ -53,7 +53,7 @@ test('compact at the upper budget, retain recent originals, and append without c
   for (let i = 0; i < 8; i += 1) add(`Request ${i} ` + '中'.repeat(2000))
   assert.equal((await userContext(event, compact, options)).summary, undefined)
   assert.equal(calls.length, 0)
-  for (let i = 8; i < 18; i += 1) add(`Request ${i} ` + '中'.repeat(2000))
+  for (let i = 8; i < 10; i += 1) add(`Request ${i} ` + '中'.repeat(2000))
   const rolled = await userContext(event, compact, options)
   assert.equal(calls.length, 1)
   assert.equal(rolled.summary, summary)
@@ -69,6 +69,15 @@ test('compact at the upper budget, retain recent originals, and append without c
   const oldPrefix = JSON.stringify({ summary: rolled.summary, messages: rolled.messages }).slice(0, -2)
   assert(JSON.stringify(grown).startsWith(oldPrefix))
   assert.equal(grown.messages.at(-1).text, event.lastUserInput)
+})
+
+test('a latest user message can exceed the usual compression trigger without being shortened', async t => {
+  const { add, event, options } = fixture(t)
+  add('Early task.' + 'x'.repeat(15 * 1024))
+  add('Current user request.' + 'y'.repeat(60 * 1024))
+  const context = await userContext(event, async () => 'Earlier task summary.', options)
+  assert.equal(context.summary, 'Earlier task summary.')
+  assert.equal(context.messages.at(-1).text, event.lastUserInput)
 })
 
 test('a failed or concurrent compaction falls back to recent originals', async t => {

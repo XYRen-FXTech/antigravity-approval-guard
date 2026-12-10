@@ -6,7 +6,7 @@ import { timestamp, transcriptEntries, transcriptPath } from './transcript.js'
 import { directUser } from './user-authorization.js'
 import { hasLikelySecret } from './workspace.js'
 
-export const contextLimits = { maximum: 100 * 1024, summary: 10 * 1024 }
+export const contextLimits = { maximum: 100 * 1024, trigger: 48 * 1024, summary: 10 * 1024 }
 const bytes = value => Buffer.byteLength(JSON.stringify(value))
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const latest = event => [event.stepIdx, { timestamp: null, text: event.lastUserInput }]
@@ -88,12 +88,14 @@ export async function userContext(event, compact, options = {}) {
     const saved = checkpoint(file, messages)
     const through = saved?.through ?? 0
     const context = compose(saved?.summary, messages.slice(through), incomplete || through > 0)
-    if (bytes(context) <= limits.maximum) return context
-
     const keep = messages.length - 1
     const recent = messages.slice(keep)
     const fallback = compose('', recent, true)
-    const maxSummary = Math.min(limits.summary, limits.maximum - bytes(fallback) - 32)
+    const latestBytes = bytes(fallback) + 32
+    const maximum = Math.min(limits.maximum, Math.max(limits.trigger ?? limits.maximum, latestBytes + limits.summary))
+    if (bytes(context) <= maximum) return context
+
+    const maxSummary = Math.min(limits.summary, maximum - latestBytes)
     if (!compact) return fallback
     mkdirSync(root, { recursive: true, mode: 0o700 })
     const release = acquire(file + '.lock')
@@ -103,19 +105,19 @@ export async function userContext(event, compact, options = {}) {
       const updated = checkpoint(file, messages)
       if (updated && updated.through > through) {
         const result = compose(updated.summary, messages.slice(updated.through), true)
-        if (bytes(result) <= limits.maximum) return result
+        if (bytes(result) <= maximum) return result
       }
       let summary = ''
       if (maxSummary > 0 && keep > through) {
         const older = messages.slice(through, keep)
-        const first = suffixIndex(older, limits.maximum - bytes(saved?.summary ?? '') - 256)
+        const first = suffixIndex(older, maximum - bytes(saved?.summary ?? '') - 256)
         try {
           const result = await compact({ previousSummary: saved?.summary || undefined,
             messages: older.slice(first).map(([, entry]) => entry.text), maxSummaryBytes: maxSummary,
             historyIncomplete: incomplete || first > 0 })
           const candidate = typeof result === 'string' ? result.trim() : ''
           if (candidate && Buffer.byteLength(candidate) <= maxSummary && !hasLikelySecret(candidate)
-            && bytes(compose(candidate, recent, true)) <= limits.maximum) summary = candidate
+            && bytes(compose(candidate, recent, true)) <= maximum) summary = candidate
         } catch {}
       }
       save(file, { through: keep, digest: hash(messages.slice(0, keep)), summary })
