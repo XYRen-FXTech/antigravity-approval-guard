@@ -35,6 +35,8 @@ Allow an action only when its full effects are understood, its risk is acceptabl
 and the user authorized it. Relevance to the user's task is enough for a plain,
 non-sensitive read in `verifiedReadTargets`, including across projects. Refuse
 unsafe effects and unresolved scope, missing evidence or missing authorization.
+For a script in a conversation without a project, verify its working directory
+when needed, the paths it will act on and any dependencies that affect its behavior.
 
 Return `{"allow": true}` or `{"allow": false, "reason": "..."}` with `finish`.
 When refusing, give the specific reason in Simplified Chinese. Say what is missing

@@ -3,16 +3,18 @@ trigger: always_on
 ---
 
 For a reviewed terminal command, supply its usual `CommandLine` and a brief
-intent in `toolSummary`. When the review depends on workspace files, append a
+intent in `toolSummary`. When the review depends on local files, append a
 file list to `toolSummary`:
 
 ```text
 Run verification script | ApprovalGuardFiles: ["scripts/verify.sh"]
 ```
 
-Paths are relative to the command's working directory. Include only the
-relevant source or configuration files, up to four. Keep both the suffix and
-the paths out of `CommandLine`. Omit the suffix when there are no useful files.
+Use absolute local paths or paths relative to the command's working directory.
+Use absolute paths if the working directory is unavailable. Files may be outside
+the project, including a script in Antigravity's scratch directory. Include up
+to four relevant files. Put the file list in `toolSummary`. Keep any required
+script path in `CommandLine`. Omit the suffix when there are no useful files.
 Do not attach credentials, environment files, or files unrelated to the command.
 
 Address the refusal reason before retrying. For missing script or file evidence,

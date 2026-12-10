@@ -67,19 +67,24 @@ test('file changes between review and the returned decision return a denial', as
   assert.equal(result.decision, 'deny')
 })
 
-test('private files, out-of-workspace paths and suspicious input are kept out of review', async t => {
+test('private files, ambiguous paths and suspicious input are kept out of review', async t => {
   const { event, root } = fixture(t)
   writeFileSync(join(root, '.env'), 'PLACEHOLDER=test\n')
-  const review = async () => { assert.fail('private data reached the reviewer') }
-  for (const name of ['.env', '../outside.txt', 'C:relative.txt']) {
+  const protectedDirectory = join(root, '.ssh')
+  mkdirSync(protectedDirectory)
+  writeFileSync(join(protectedDirectory, 'notes.txt'), 'fixture\n')
+  let reviews = 0
+  const review = async () => { reviews += 1; return approved }
+  for (const name of ['.env', '.ssh/notes.txt', 'C:relative.txt']) {
     event.toolCall.args = {
-      CommandLine: 'bash ./check.sh',
+      CommandLine: 'whoami',
       toolSummary: 'Check | ApprovalGuardFiles: ' + JSON.stringify([name]),
     }
     assert.equal((await decide(event, review)).decision, 'deny')
   }
   event.toolCall.args = { CommandLine: 'bash ./check.sh --token=' + 'x'.repeat(20) }
   assert.equal((await decide(event, review)).decision, 'deny')
+  assert.equal(reviews, 0)
 })
 
 test('delegation, escalation and invalid model results do not auto-approve', async t => {
@@ -289,6 +294,57 @@ test('a recognized script needs file evidence before model review', async t => {
     return approved
   })
   assert.equal(result.decision, 'auto_approve')
+})
+
+test('a project can attach local file evidence by absolute or cross-directory relative path', async t => {
+  const { event, root } = fixture(t)
+  const project = join(root, 'project')
+  const note = join(root, 'notes.md')
+  mkdirSync(project)
+  writeFileSync(join(root, 'check.py'), 'print("fixture")\n')
+  writeFileSync(note, 'Related project notes\n')
+  event.cwd = project
+  event.workspacePaths = [project]
+  event.toolCall.args = { CommandLine: 'python ../check.py',
+    toolSummary: 'Inspect the fixture | ApprovalGuardFiles: ' + JSON.stringify(['../check.py', note]) }
+  const result = await decide(event, async ({ agentContext: { action } }) => {
+    assert.equal(action.scriptEvidence, 'provided')
+    assert.deepEqual(action.files, [{ path: '../check.py', text: 'print("fixture")\n' }, { path: note, text: 'Related project notes\n' }])
+    return approved
+  })
+  assert.equal(result.decision, 'auto_approve')
+})
+
+test('a standalone script in Antigravity scratch can be reviewed with exact file evidence', async t => {
+  const { event, root } = fixture(t)
+  const scratch = join(root, '.gemini', 'antigravity', 'brain', 'fixture', 'scratch')
+  const script = join(scratch, 'inspect.py')
+  const note = join(scratch, 'notes.md')
+  mkdirSync(scratch, { recursive: true })
+  const text = 'print("inspection fixture")\n'
+  writeFileSync(script, text)
+  writeFileSync(note, 'related evidence\n')
+  event.cwd = ''
+  event.workspacePaths = []
+  event.toolCall.args.CommandLine = `python "${script}"`
+  const attach = path => { event.toolCall.args.toolSummary = 'Inspect | ApprovalGuardFiles: ' + JSON.stringify([path]) }
+  let reviews = 0
+  const review = async ({ agentContext: { action } }) => {
+    reviews += 1
+    assert.equal(action.scope, 'standalone')
+    assert.equal(action.scriptEvidence, 'provided')
+    assert.deepEqual(action.files, [{ path: script, text }])
+    return approved
+  }
+  attach(note)
+  assert.match((await decide(event, review)).reason, /缺少将要执行的脚本内容/)
+  assert.equal(reviews, 0)
+  attach(script)
+  assert.equal((await decide(event, review)).decision, 'auto_approve')
+  assert.equal(reviews, 1)
+  assert.equal((await decide(event, async () => ({ allow: false, reason: '用户未授权这次检查。' }))).decision, 'deny')
+  event.toolCall.args.CommandLine = 'echo CHECK > local.txt'
+  assert.equal((await decide(event, async () => approved)).decision, 'deny')
 })
 
 test('a model refusal for missing script evidence only requests evidence', async t => {

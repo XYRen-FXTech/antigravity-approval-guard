@@ -2,6 +2,7 @@ import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } fro
 import { extname, isAbsolute, parse, relative, resolve, sep } from 'node:path'
 
 const privateName = /secret|credential|password|passwd|token|^id_(?:rsa|ed25519)|\.(?:pem|key|p12|pfx|kdbx)$/i
+const privateDirectory = /^(?:\.aws|\.azure|\.codex|\.git|\.gnupg|\.kube|\.ssh)$/i
 const deviceName = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i
 const textExtension = new Set([
   '.c', '.cpp', '.cs', '.css', '.go', '.h', '.html', '.java', '.js', '.json', '.jsx',
@@ -20,18 +21,19 @@ function localPath(value) {
     && (sep === '\\' || !remainder.includes('\\'))
 }
 
-function safeRelativePart(part) {
-  return !part.startsWith('.') && !/[. ]$/.test(part) && !deviceName.test(part) && !privateName.test(part)
+function safeParts(parts, allowHiddenDirectories) {
+  return parts.every((part, index) => (!part.startsWith('.')
+    || allowHiddenDirectories && index < parts.length - 1 && !privateDirectory.test(part))
+    && !/[. ]$/.test(part) && !deviceName.test(part) && !privateName.test(part))
 }
 
-export function scopedPath(root, base, requested) {
+export function scopedPath(root, base, requested, allowHiddenDirectories = false) {
   if (!localPath(root) || !localPath(requested)) return
-  // Reject an explicitly supplied traversal or hidden component before normalization.
   const operand = requested.replace(/^[A-Za-z]:[\\/]/, '')
-  if (operand.split(/[\\/]/).some(part => part && part !== '.' && !safeRelativePart(part))) return
+  if (!safeParts(operand.split(/[\\/]/).filter(part => part && part !== '.'), allowHiddenDirectories)) return
   const path = resolve(base, requested)
   const segments = relative(root, path).split(sep).filter(Boolean)
-  if (!isAbsolute(root) || isAbsolute(relative(root, path)) || segments.some(part => !safeRelativePart(part))) return
+  if (!isAbsolute(root) || isAbsolute(relative(root, path)) || !safeParts(segments, allowHiddenDirectories)) return
   try {
     if (relative(root, realpathSync(root)) !== '') return
     let current = root
@@ -69,7 +71,7 @@ export function textFile(entry, maxBytes) {
     || /^(?:readme|license|changelog|makefile|dockerfile)$/i.test(entry.path.split(sep).at(-1))
 }
 
-export function readTarget(cwd, requested) {
+function localFileEntry(cwd, requested, allowHiddenDirectories = false) {
   if (!localPath(requested)) return
   try {
     let base = cwd
@@ -85,19 +87,27 @@ export function readTarget(cwd, requested) {
     if (parts.includes('..')) return
     const path = resolve(base, requested)
     const root = parse(path).root
-    const entry = scopedPath(root, root, path)
-    if (textFile(entry, 256 * 1024)) return entry.path
+    return scopedPath(root, root, path, allowHiddenDirectories)
   } catch {
     return undefined
   }
+}
+
+export function readTarget(cwd, requested) {
+  const entry = localFileEntry(cwd, requested)
+  if (textFile(entry, 256 * 1024)) return entry.path
+}
+
+export function evidencePath(cwd, requested) {
+  return localFileEntry(cwd, requested, true)?.path
 }
 
 function sameFile(a, b) {
   return ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].every(key => a[key] === b[key])
 }
 
-export function readEvidence(scope, requested) {
-  const entry = scopedPath(scope.root, scope.cwd, requested)
+export function readEvidence(cwd, requested) {
+  const entry = localFileEntry(cwd, requested, true)
   if (!textFile(entry, 8192) || hasLikelySecret(requested)) throw new Error('Unsupported evidence file')
   const { path, info } = entry
   const file = openSync(path, 'r')
@@ -109,11 +119,12 @@ export function readEvidence(scope, requested) {
     const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, read))
     if (text.includes('\0') || hasLikelySecret(text)) throw new Error('Unsupported evidence contents')
     return {
-      path: relative(scope.root, path),
+      path,
+      requested,
       text,
       unchanged() {
         try {
-          const current = scopedPath(scope.root, scope.cwd, requested)
+          const current = localFileEntry(cwd, requested, true)
           return current?.path === path && sameFile(info, current.info)
         } catch {
           return false

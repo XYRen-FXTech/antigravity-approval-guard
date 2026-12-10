@@ -1,4 +1,4 @@
-import { relative, resolve } from 'node:path'
+import { relative } from 'node:path'
 import { agentHistory } from './agent-context.js'
 import { invokedScript, ordinaryRead } from './command-evidence.js'
 import { resolveDelegation } from './delegation.js'
@@ -6,7 +6,7 @@ import { matchFastPath } from './fast-path.js'
 import { standaloneReadOnly } from './standalone.js'
 import { directUser } from './user-authorization.js'
 import { contextLimits, userContext } from './user-context.js'
-import { hasLikelySecret, readEvidence, workspaceScope } from './workspace.js'
+import { evidencePath, hasLikelySecret, readEvidence, workspaceScope } from './workspace.js'
 
 const knownArgs = new Set([
   'CommandLine', 'Cwd', 'WaitMsBeforeAsync', 'toolSummary', 'IsDaemon',
@@ -72,8 +72,8 @@ export async function decide(event, review, loadContext = userContext, loadHisto
   }
   if (requiresNativePermission) return reject('此命令请求沙箱外执行、持久运行或复用终端，请改成普通前台命令。')
 
-  const hasVerifiableScope = Boolean(scope || readTargets || standaloneReadOnly(args.CommandLine))
   let evidence
+  let inspected
   let verdict
   try {
     const delegation = primary ? undefined : await loadDelegation(event, attemptedAt)
@@ -81,11 +81,10 @@ export async function decide(event, review, loadContext = userContext, loadHisto
       return reject('无法核实子 Agent 的委派关系或工作目录。请交由主 Agent 核对后提交。')
     }
     const { summary, files } = toolSummary(args.toolSummary)
-    if (!scope && files.length) return reject('当前命令没有可核实的项目目录，无法收集附带文件证据。普通只读命令可直接指定本地文件。')
-    evidence = files.map(file => readEvidence(scope, file))
+    evidence = files.map(file => readEvidence(cwd, file))
     const script = invokedScript(args.CommandLine)
-    const inspected = script && scope
-      && evidence.some(file => relative(resolve(scope.cwd, script), resolve(scope.root, file.path)) === '')
+    const scriptPath = script && evidence.length && evidencePath(cwd, script)
+    inspected = scriptPath && evidence.some(file => relative(file.path, scriptPath) === '')
     if (script && !inspected) {
       return reject(`缺少将要执行的脚本内容。请把 ${JSON.stringify(script)} 加入 toolSummary 的 ApprovalGuardFiles，再原样重试。`)
     }
@@ -104,7 +103,7 @@ export async function decide(event, review, loadContext = userContext, loadHisto
       intent: summary,
       verifiedReadTargets: readTargets ?? [],
       scriptEvidence: inspected ? 'provided' : undefined,
-      files: evidence.map(({ path, text }) => ({ path, text })),
+      files: evidence.map(({ requested, text }) => ({ path: requested, text })),
     } } })
   } catch {
     return reject('未能核实审查结果或附带的文件证据，请检查并补齐与本次命令有关的普通文本文件后重试。')
@@ -114,6 +113,7 @@ export async function decide(event, review, loadContext = userContext, loadHisto
     return reject('目标文件在审查期间发生变化，请检查后重新提交。')
   }
   if (verdict?.allow === true) {
+    const hasVerifiableScope = scope || readTargets || standaloneReadOnly(args.CommandLine) || (standalone && inspected)
     if (!hasVerifiableScope) {
       return reject('无法在当前目录范围内核实命令的副作用。请使用只读命令，或在相应项目内重新提交。')
     }
