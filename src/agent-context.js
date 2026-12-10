@@ -16,9 +16,11 @@ function askDirectory(event, home, store) {
   return join(store ?? process.env.PLUGIN_DATA ?? join(home, '.gemini', 'approval-guard'), 'ask-history', key)
 }
 
-function askEntry(step, time, questions, result) {
+function askEntry(step, time, questions, result, source) {
   if (!Array.isArray(questions) || typeof result !== 'string') return
-  const entry = { step, timestamp: time, tool: 'ask_question', status: 'done', questions, result }
+  const answered = source === 'native' && timestamp(completionTime.exec(result)?.[1]) !== null
+    && /^A[1-9]\d*:[ \t]*\S/m.test(result)
+  const entry = { step, timestamp: time, tool: 'ask_question', status: 'done', source, answered, questions, result }
   if (bytes(entry) <= agentLimits.maximum && !hasLikelySecret(JSON.stringify(entry))) return entry
 }
 
@@ -28,7 +30,7 @@ export function recordAsk(event, options = {}) {
   const result = event.result
   if (typeof result !== 'string') return
   const time = timestamp(completionTime.exec(result)?.[1]) ?? new Date().toISOString()
-  const entry = askEntry(event.stepIdx, time, event.toolCall.args?.questions, result)
+  const entry = askEntry(event.stepIdx, time, event.toolCall.args?.questions, result, 'native')
   if (!entry) return
   try {
     const path = askDirectory(event, options.home ?? homedir(), options.store)
@@ -45,7 +47,7 @@ function nativeAsks(event, home, store) {
       if (!/^\d+\.json$/.test(file) || Number.parseInt(file, 10) >= event.stepIdx) continue
       try {
         const value = JSON.parse(readFileSync(join(path, file), 'utf8'))
-        const entry = askEntry(Number.parseInt(file, 10), timestamp(value.timestamp), value.questions, value.result)
+        const entry = askEntry(Number.parseInt(file, 10), timestamp(value.timestamp), value.questions, value.result, 'native')
         if (entry) entries.set(entry.step, entry)
       } catch {}
     }
@@ -81,7 +83,7 @@ function finishBatch(batch, results, asks, emit) {
       const result = calls.length === 1 && results.length === 1 ? results[0] : undefined
       if (result?.status === 'DONE' && typeof result.content === 'string'
         && completionTime.test(result.content) && /^A\d+:/m.test(result.content) && !asks.has(result.step_index)) {
-        const entry = askEntry(result.step_index, timestamp(result.created_at), call.args?.questions, result.content)
+        const entry = askEntry(result.step_index, timestamp(result.created_at), call.args?.questions, result.content, 'transcript')
         if (entry) emit(entry)
       }
       continue
@@ -92,10 +94,10 @@ function finishBatch(batch, results, asks, emit) {
 }
 
 export async function agentHistory(event, options = {}) {
-  if (!directUser(event) || !Number.isSafeInteger(event.stepIdx)) return []
+  if (!Number.isSafeInteger(event.stepIdx)) return []
   const home = options.home ?? homedir()
   const limits = options.limits ?? agentLimits
-  const asks = nativeAsks(event, home, options.store)
+  const asks = directUser(event) ? nativeAsks(event, home, options.store) : new Map()
   const entries = [...asks.values()]
   try {
     const path = transcriptPath(event, home)
@@ -133,4 +135,19 @@ export async function agentHistory(event, options = {}) {
     }
   }
   return recent.map(({ entry }) => entry)
+}
+
+export function rootAnswers(event, attemptedAt, home = homedir()) {
+  if (!directUser(event)) return []
+  // A native answer can be recorded before the root transcript flushes its result.
+  const answers = [...nativeAsks({ ...event, stepIdx: Infinity }, home).values()].filter(entry => entry.answered
+    && entry.timestamp && Date.parse(entry.timestamp) <= Date.parse(attemptedAt)).sort((a, b) => a.step - b.step)
+  let size = 2
+  const recent = []
+  for (const { step, ...entry } of answers.reverse()) {
+    size += bytes(entry) + 1
+    if (size > agentLimits.retained) break
+    recent.unshift(entry)
+  }
+  return recent
 }

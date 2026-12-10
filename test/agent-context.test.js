@@ -47,7 +47,20 @@ test('project tool calls, retain explicit summaries and complete native question
   assert.deepEqual(history[3].questions, questions)
   assert.equal(history[3].result, result)
   assert.equal(history[3].timestamp, '2025-01-01T00:00:02Z')
+  assert.equal(history[3].source, 'native')
+  assert.equal(history[3].answered, true)
   assert.doesNotMatch(JSON.stringify(history), /RAW_FILE_OUTPUT|RAW_TERMINAL_OUTPUT|git push origin main|not visible/)
+})
+
+test('an answer inferred from the transcript carries context without verified user provenance', async t => {
+  const { event, options, add } = fixture(t)
+  const questions = [{ question: 'Which branch?', options: ['main'], is_multi_select: false }]
+  add({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'ask_question', args: { questions } }] })
+  add({ type: 'GENERIC', content: 'Created At: 2025-01-01T00:00:00Z\nCompleted At: 2025-01-01T00:00:02Z\nA1: main' })
+  const [entry] = await agentHistory(event, options)
+  assert.equal(entry.source, 'transcript')
+  assert.equal(entry.answered, false)
+  assert.deepEqual(entry.questions, questions)
 })
 
 test('execution history shrinks from 200 KiB to 50 KiB and then appends', async t => {

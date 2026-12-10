@@ -1,21 +1,29 @@
 import { createReadStream, realpathSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { createInterface } from 'node:readline'
-import { directUser } from './user-authorization.js'
 
 const surfaces = ['antigravity', 'antigravity-cli', 'antigravity-ide']
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 
-export function transcriptPath(event, home) {
-  if (!directUser(event) || !uuid.test(event.conversationId) || !Number.isSafeInteger(event.stepIdx)
+export function conversationTranscript(home, surface, id) {
+  if (!surfaces.includes(surface) || !uuid.test(id ?? '')) return
+  const suffix = ['.gemini', surface, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl']
+  const path = join(home, ...suffix)
+  try {
+    if (relative(realpathSync(path), join(realpathSync(home), ...suffix)) === '') return path
+  } catch {}
+}
+
+export function transcriptLocation(event, home) {
+  if (!uuid.test(event.conversationId ?? '') || !Number.isSafeInteger(event.stepIdx)
     || typeof event.transcriptPath !== 'string') return
   for (const surface of surfaces) {
-    const suffix = ['.gemini', surface, 'brain', event.conversationId, '.system_generated', 'logs', 'transcript.jsonl']
-    const path = join(home, ...suffix)
-    if (relative(event.transcriptPath, path) !== '') continue
-    if (relative(realpathSync(path), join(realpathSync(home), ...suffix)) === '') return path
+    const path = conversationTranscript(home, surface, event.conversationId)
+    if (path && relative(event.transcriptPath, path) === '') return { path, surface }
   }
 }
+
+export function transcriptPath(event, home) { return transcriptLocation(event, home)?.path }
 
 export function timestamp(value) {
   return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value) && Number.isFinite(Date.parse(value)) ? value : null

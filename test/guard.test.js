@@ -3,9 +3,9 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { agentHistory, recordAsk } from '../src/agent-context.js'
 import { decide } from '../src/guard.js'
 import { parseReviewStream } from '../src/reviewer.js'
-import { approvalStore } from '../src/user-authorization.js'
 
 const approved = { allow: true }
 
@@ -239,77 +239,46 @@ test('oversized script evidence is rejected before any part is sent to the model
   assert.equal(called, false)
 })
 
-test('a verified answer is matched automatically and consumed only on approval', async t => {
+test('a native answer reaches the reviewer in execution history without a receipt', async t => {
   const { event, root } = fixture(t)
-  const approvals = approvalStore(join(root, 'answers'))
-  const originalCommand = 'git push origin main'
-  event.toolCall.args.CommandLine = originalCommand
-  let reviews = 0
-  const review = async request => {
-    reviews += 1
-    assert.deepEqual(Object.keys(request), ['userContext', 'agentContext'])
-    assert.deepEqual(request.agentContext.userApproval, {
-      source: 'Antigravity ask_question', scope: 'exact command and working directory', userConfirmed: true,
-    })
-    assert.equal(request.agentContext.action.scriptEvidence, undefined)
-    assert.equal(request.agentContext.action.intent, 'Check')
-    assert.deepEqual(request.agentContext.action.files, [])
-    return approved
-  }
-  const missing = await decide(event, async () => ({ allow: false, reason: '需要用户授权：请确认单次推送。' }), approvals)
+  const options = { store: join(root, 'answers') }
+  const question = '是否允许将测试提交推送到 origin/main？'
+  event.stepIdx = 10
+  event.toolCall.args.CommandLine = 'git push origin main'
+  event.toolCall.args.toolSummary = 'Checkpoint the reviewed changes'
+  const missing = await decide(event, async () => ({ allow: false, reason: '请确认是否允许推送。' }))
   assert.equal(missing.decision, 'deny')
-  assert.match(missing.reason, /需要用户授权/)
-  const id = missing.reason.match(/AGY-[a-f0-9]{24}/)[0]
-  const question = JSON.parse(missing.reason.split('原样提出这个单选问题 ')[1].split('，选项为')[0])
-  event.toolCall.args.toolSummary = `Check | ApprovalGuardAuthorization: ${id}`
-  const completed = {
+  assert.equal(missing.reason, 'Approval Guard · 请确认是否允许推送。')
+  recordAsk({
     ...event,
     hookEventName: 'PostToolUse',
+    stepIdx: 9,
     error: false,
     toolCall: { name: 'ask_question', args: { questions: [{
-      question, is_multi_select: false, options: ['允许执行这条命令', '不允许执行'],
+      question, is_multi_select: false, options: ['批准单次推送', '暂不推送'],
     }] } },
-    result: 'Created At: 2025-01-01T00:00:00Z\nCompleted At: 2025-01-01T00:00:03Z\nA1: 允许执行这条命令',
-  }
-  assert.equal((await decide(event, review, approvals)).decision, 'deny')
-  approvals.record({ ...completed, error: 'cancelled' })
-  approvals.record({ ...completed, toolCall: {
-    ...completed.toolCall, args: { questions: [{ ...completed.toolCall.args.questions[0], question: question + '?' }] },
-  } })
-  assert.equal((await decide(event, review, approvals)).decision, 'deny')
-  approvals.record(completed)
-  assert.equal((await decide({ ...event, conversationId: 'other', rootConversationId: 'other' }, review, approvals)).decision, 'deny')
-  event.toolCall.args.CommandLine = 'git push origin other'
-  assert.equal((await decide(event, review, approvals)).decision, 'deny')
-  event.toolCall.args.CommandLine = originalCommand
-  assert.equal((await decide({ ...event, cwd: join(root, 'other') }, review, approvals)).decision, 'deny')
-  assert.equal(reviews, 0)
-  event.toolCall.args.toolSummary = 'Check'
-  assert.equal((await decide(event, async () => { throw new Error('review unavailable') }, approvals)).decision, 'deny')
-  assert(approvals.verify(event, id))
-  assert.equal((await decide(event, async () => ({ allow: false, reason: '脚本证据仍缺失。' }), approvals)).decision, 'deny')
-  const replies = await Promise.all([decide(event, review, approvals), decide(event, review, approvals)])
-  assert.deepEqual(replies.map(reply => reply.decision).sort(), ['auto_approve', 'deny'])
-  assert.equal(reviews, 2)
-  const again = await decide(event, async request => {
-    assert.equal(request.agentContext.userApproval, undefined)
-    return { allow: false, reason: '需要用户授权：请确认单次推送。' }
-  }, approvals)
-  assert.equal(again.decision, 'deny')
-  assert.equal(approvals.find(event), undefined)
+    result: 'Created At: 2025-01-01T00:00:00Z\nCompleted At: 2025-01-01T00:00:03Z\nA1: 批准单次推送',
+  }, options)
+  const result = await decide(event, async ({ userContext, agentContext }) => {
+    assert(!JSON.stringify(userContext).includes(question))
+    assert.equal(agentContext.action.intent, 'Checkpoint the reviewed changes')
+    assert.equal(agentContext.history.length, 1)
+    const answer = agentContext.history[0]
+    assert.equal(answer.source, 'native')
+    assert.equal(answer.answered, true)
+    assert.equal(answer.questions[0].question, question)
+    assert.match(answer.result, /A1: 批准单次推送/)
+    assert.equal(answer.timestamp, '2025-01-01T00:00:03Z')
+    return approved
+  }, undefined, input => agentHistory(input, options))
+  assert.equal(result.decision, 'auto_approve')
 })
 
-test('a recognized script needs file evidence even with a verified grant', async t => {
+test('a recognized script needs file evidence before model review', async t => {
   const { event, root } = fixture(t)
   writeFileSync(join(root, 'check.py'), 'print("fixture")\n')
   event.toolCall.args.CommandLine = 'python ./check.py'
-  const approvals = {
-    find: () => 'AGY-000000000000000000000000',
-    verify: () => ({ userConfirmed: true }),
-    request: () => assert.fail('Evidence shortages should not suggest an ask'),
-    consume: () => true,
-  }
-  const missing = await decide(event, async () => assert.fail('A script without evidence should not reach the model'), approvals)
+  const missing = await decide(event, async () => assert.fail('A script without evidence should not reach the model'))
   assert.equal(missing.decision, 'deny')
   assert.match(missing.reason, /ApprovalGuardFiles/)
   assert.doesNotMatch(missing.reason, /ask_question|AGY-/)
@@ -318,15 +287,14 @@ test('a recognized script needs file evidence even with a verified grant', async
     assert.equal(request.agentContext.action.scriptEvidence, 'provided')
     assert.equal(request.agentContext.action.files[0].path, 'check.py')
     return approved
-  }, approvals)
+  })
   assert.equal(result.decision, 'auto_approve')
 })
 
 test('a model refusal for missing script evidence only requests evidence', async t => {
-  const { event, root } = fixture(t)
+  const { event } = fixture(t)
   event.toolCall.args.CommandLine = '& "python.exe" "./check.py"'
-  const approvals = approvalStore(join(root, 'answers'))
-  const result = await decide(event, async () => ({ allow: false, reason: '缺少脚本内容证据，请附上 check.py。' }), approvals)
+  const result = await decide(event, async () => ({ allow: false, reason: '缺少脚本内容证据，请附上 check.py。' }))
   assert.equal(result.decision, 'deny')
   assert.match(result.reason, /缺少脚本内容证据/)
   assert.doesNotMatch(result.reason, /ask_question|AGY-/)

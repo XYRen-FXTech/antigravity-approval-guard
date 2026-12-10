@@ -1,7 +1,6 @@
 import { recordAsk } from './agent-context.js'
 import { decide } from './guard.js'
 import { compactWithAgy, reviewWithAgy } from './reviewer.js'
-import { approvalStore } from './user-authorization.js'
 import { userContext } from './user-context.js'
 
 const chunks = []
@@ -14,13 +13,11 @@ try {
     chunks.push(chunk)
   }
   const event = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-  const approvals = approvalStore()
   if (event.hookEventName === 'PostToolUse') {
     recordAsk(event)
-    approvals.record(event)
     decision = {}
   } else {
-    decision = await decide(event, reviewWithAgy, approvals, input => userContext(input, compactWithAgy))
+    decision = await decide(event, reviewWithAgy, input => userContext(input, compactWithAgy))
   }
 } catch {
   decision = process.argv.includes('--post') ? {}

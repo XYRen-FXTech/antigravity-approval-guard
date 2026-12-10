@@ -16,10 +16,12 @@ the paths out of `CommandLine`. Omit the suffix when there are no useful files.
 Do not attach credentials, environment files, or files unrelated to the command.
 
 Address the refusal reason before retrying. For missing script or file evidence,
-attach the requested paths with `ApprovalGuardFiles` and retry. When user
-authorization is the only missing requirement and a question is supplied, call
-native `ask_question` with its exact decoded text, both given choices and
-`is_multi_select: false`. After the
-user selects `允许执行这条命令`, retry the same command and working directory.
-Approval Guard matches the answer automatically. Treat an unsafe-action refusal
-as a direction to find a safer action.
+attach the requested paths with `ApprovalGuardFiles`. When user authorization
+is needed, decide whether to call native `ask_question`. Describe the proposed
+operation, target and scope clearly, then retry within the user's answer. The
+reviewer sees the native question and answer in the execution history. Treat an
+unsafe-action refusal as a direction to find a safer action.
+
+As a delegated Agent, submit commands within the assigned workspace and task.
+If the review needs further user authorization, tell the parent what must be
+confirmed in the root conversation before retrying.

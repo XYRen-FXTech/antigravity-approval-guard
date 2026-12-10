@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSyn
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { timestamp, transcriptEntries, transcriptPath } from './transcript.js'
+import { directUser } from './user-authorization.js'
 import { hasLikelySecret } from './workspace.js'
 
 export const contextLimits = { maximum: 100 * 1024, summary: 10 * 1024 }
@@ -24,8 +25,10 @@ async function userMessages(event, path) {
   }
   const messages = [...records].sort(([a], [b]) => a - b)
   const last = messages.at(-1)
-  if (last?.[1].text?.trim() === event.lastUserInput.trim()) last[1].text = event.lastUserInput
-  else messages.push(latest(event))
+  if (typeof event.lastUserInput === 'string' && event.lastUserInput.trim()) {
+    if (last?.[1].text?.trim() === event.lastUserInput.trim()) last[1].text = event.lastUserInput
+    else messages.push(latest(event))
+  }
   return { messages, incomplete }
 }
 
@@ -74,7 +77,8 @@ function save(file, value) {
 export async function userContext(event, compact, options = {}) {
   const home = options.home ?? homedir()
   const limits = options.limits ?? contextLimits
-  const fallbackLatest = [latest(event)]
+  const fallbackLatest = typeof event.lastUserInput === 'string' && event.lastUserInput.trim() ? [latest(event)] : []
+  if (!directUser(event)) return compose('', fallbackLatest, false)
   try {
     const path = transcriptPath(event, home)
     if (!path) return compose('', fallbackLatest, false)
