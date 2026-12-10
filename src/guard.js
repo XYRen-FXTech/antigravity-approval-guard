@@ -1,12 +1,11 @@
-import { relative } from 'node:path'
 import { agentHistory } from './agent-context.js'
-import { invokedScript, ordinaryRead } from './command-evidence.js'
+import { ordinaryRead } from './command-evidence.js'
 import { resolveDelegation } from './delegation.js'
 import { matchFastPath } from './fast-path.js'
 import { standaloneReadOnly } from './standalone.js'
 import { directUser } from './user-authorization.js'
 import { contextLimits, userContext } from './user-context.js'
-import { evidencePath, hasLikelySecret, readEvidence, workspaceScope } from './workspace.js'
+import { hasLikelySecret, readEvidence, workspaceScope } from './workspace.js'
 
 const knownArgs = new Set([
   'CommandLine', 'Cwd', 'WaitMsBeforeAsync', 'toolSummary', 'IsDaemon',
@@ -14,11 +13,12 @@ const knownArgs = new Set([
 ])
 const reject = reason => ({ decision: 'deny', reason: 'Approval Guard · ' + reason })
 const approve = reason => ({ decision: 'auto_approve', reason: 'Approval Guard · ' + reason })
+const filesMarker = ' | ApprovalGuardFiles: '
 
 function reviewerReason(verdict, fallback) {
   const reason = verdict?.reason
   if (typeof reason !== 'string' || !/\p{Script=Han}/u.test(reason) || hasLikelySecret(reason)) return fallback
-  return reason.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 260) || fallback
+  return reason.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 600) || fallback
 }
 
 function toolSummary(value) {
@@ -28,10 +28,9 @@ function toolSummary(value) {
   const authorizationMarker = ' | ApprovalGuardAuthorization: '
   const approvalIndex = value.lastIndexOf(authorizationMarker)
   if (approvalIndex >= 0) value = value.slice(0, approvalIndex)
-  const marker = ' | ApprovalGuardFiles: '
-  const index = value.indexOf(marker)
+  const index = value.indexOf(filesMarker)
   if (index < 0) return { summary: value, files: [] }
-  const files = JSON.parse(value.slice(index + marker.length))
+  const files = JSON.parse(value.slice(index + filesMarker.length))
   if (!Array.isArray(files) || files.length > 4
     || files.some(file => typeof file !== 'string' || !file.trim() || file.length > 260)) {
     throw new Error('Invalid evidence list')
@@ -57,7 +56,8 @@ export async function decide(event, review, loadContext = userContext, loadHisto
 
   const requiresNativePermission = Boolean(args.BypassSandbox || args.IsDaemon || args.RunPersistent
     || args.RequestedTerminalID || args.NotificationTimeoutSeconds)
-  const fastPath = scope && !requiresNativePermission && matchFastPath(args.CommandLine, scope)
+  const hasAttachments = typeof args.toolSummary === 'string' && args.toolSummary.includes(filesMarker)
+  const fastPath = scope && !requiresNativePermission && !hasAttachments && matchFastPath(args.CommandLine, scope)
   if (fastPath) return approve(fastPath + '.')
 
   const primary = directUser(event)
@@ -67,13 +67,9 @@ export async function decide(event, review, loadContext = userContext, loadHisto
     return reject('授权上下文缺失、过长或可能含敏感信息，请向用户核实需求或缩小命令范围后重试。')
   }
   const readTargets = ordinaryRead(args.CommandLine, cwd)
-  if (!scope && !standalone && !readTargets) {
-    return reject('当前工作目录无法核实为项目内目录。请修正工作路径，或用明确的只读文件命令。')
-  }
   if (requiresNativePermission) return reject('此命令请求沙箱外执行、持久运行或复用终端，请改成普通前台命令。')
 
   let evidence
-  let inspected
   let verdict
   try {
     const delegation = primary ? undefined : await loadDelegation(event, attemptedAt)
@@ -81,13 +77,10 @@ export async function decide(event, review, loadContext = userContext, loadHisto
       return reject('无法核实子 Agent 的委派关系或工作目录。请交由主 Agent 核对后提交。')
     }
     const { summary, files } = toolSummary(args.toolSummary)
-    evidence = files.map(file => readEvidence(cwd, file))
-    const script = invokedScript(args.CommandLine)
-    const scriptPath = script && evidence.length && evidencePath(cwd, script)
-    inspected = scriptPath && evidence.some(file => relative(file.path, scriptPath) === '')
-    if (script && !inspected) {
-      return reject(`缺少将要执行的脚本内容。请把 ${JSON.stringify(script)} 加入 toolSummary 的 ApprovalGuardFiles，再原样重试。`)
+    if (!scope && !standalone && !readTargets && !files.length) {
+      return reject('当前工作目录无法核实为项目内目录。请修正工作路径，或附上与命令有关的文件。')
     }
+    evidence = files.map(file => readEvidence(cwd, file))
     const [user, history] = await Promise.all([loadContext(delegation?.authorityEvent ?? event), loadHistory(event)])
     if (delegation && !user.messages.some(message => typeof message.text === 'string') && !delegation.answers.length) {
       return reject('无法核实根会话的用户授权。请主 Agent 向用户确认。')
@@ -102,8 +95,7 @@ export async function decide(event, review, loadContext = userContext, loadHisto
       toolArguments: { ...args, CommandLine: undefined, Cwd: undefined, toolSummary: undefined },
       intent: summary,
       verifiedReadTargets: readTargets ?? [],
-      scriptEvidence: inspected ? 'provided' : undefined,
-      files: evidence.map(({ requested, text }) => ({ path: requested, text })),
+      files: evidence.map(({ path, text }) => ({ path, text })),
     } } })
   } catch {
     return reject('未能核实审查结果或附带的文件证据，请检查并补齐与本次命令有关的普通文本文件后重试。')
@@ -113,7 +105,7 @@ export async function decide(event, review, loadContext = userContext, loadHisto
     return reject('目标文件在审查期间发生变化，请检查后重新提交。')
   }
   if (verdict?.allow === true) {
-    const hasVerifiableScope = scope || readTargets || standaloneReadOnly(args.CommandLine) || (standalone && inspected)
+    const hasVerifiableScope = scope || readTargets || standaloneReadOnly(args.CommandLine) || evidence.length
     if (!hasVerifiableScope) {
       return reject('无法在当前目录范围内核实命令的副作用。请使用只读命令，或在相应项目内重新提交。')
     }

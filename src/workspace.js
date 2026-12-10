@@ -98,10 +98,6 @@ export function readTarget(cwd, requested) {
   if (textFile(entry, 256 * 1024)) return entry.path
 }
 
-export function evidencePath(cwd, requested) {
-  return localFileEntry(cwd, requested, true)?.path
-}
-
 function sameFile(a, b) {
   return ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].every(key => a[key] === b[key])
 }
@@ -120,7 +116,6 @@ export function readEvidence(cwd, requested) {
     if (text.includes('\0') || hasLikelySecret(text)) throw new Error('Unsupported evidence contents')
     return {
       path,
-      requested,
       text,
       unchanged() {
         try {

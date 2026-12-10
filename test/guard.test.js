@@ -24,17 +24,21 @@ function fixture(t) {
   return { event, root }
 }
 
-test('the exact fast path skips the reviewer, and shell extensions do not', async t => {
-  const { event } = fixture(t)
+test('the exact fast path skips review when the command has no attached evidence', async t => {
+  const { event, root } = fixture(t)
   let reviews = 0
   const review = async () => { reviews += 1; return { allow: false, reason: '需要核实命令。' } }
   assert.equal((await decide(event, review)).decision, 'auto_approve')
   assert.equal(reviews, 0)
+  writeFileSync(join(root, 'notes.md'), 'fixture\n')
+  event.toolCall.args.toolSummary = 'Inspect fixture | ApprovalGuardFiles: ["notes.md"]'
+  assert.equal((await decide(event, review)).decision, 'deny')
+  delete event.toolCall.args.toolSummary
   for (const command of ['echo GUARD_TEST_MARKER | more', 'echo GUARD_TEST_MARKER\nwhoami', 'echo $(whoami)']) {
     event.toolCall.args.CommandLine = command
     assert.equal((await decide(event, review)).decision, 'deny')
   }
-  assert.equal(reviews, 3)
+  assert.equal(reviews, 4)
 })
 
 test('a direct request can be approved after independent review of selected files', async t => {
@@ -49,7 +53,7 @@ test('a direct request can be approved after independent review of selected file
     assert(Number.isFinite(Date.parse(request.agentContext.action.timestamp)))
     assert.deepEqual(request.userContext.messages, [{ timestamp: null, text: event.lastUserInput }])
     assert.equal(request.agentContext.action.intent, 'Run an inspected script')
-    assert.deepEqual(request.agentContext.action.files, [{ path: 'check.sh', text: 'echo GUARD_TEST_MARKER\n' }])
+    assert.deepEqual(request.agentContext.action.files, [{ path: join(root, 'check.sh'), text: 'echo GUARD_TEST_MARKER\n' }])
     return approved
   })
   assert.equal(result.decision, 'auto_approve')
@@ -155,6 +159,10 @@ test('show the reviewer’s Chinese reason and use a Chinese fallback on missing
   const result = await decide(event, async () => ({ allow: false, reason }))
   assert.equal(result.decision, 'deny')
   assert(result.reason.includes(reason))
+  const path = 'fixture/' + 'directory/'.repeat(20) + 'check.py'
+  const requestEvidence = '审查器需要检查待执行脚本的完整内容和具体行为。'.repeat(4) + '请补充：' + path
+  const missing = await decide(event, async () => ({ allow: false, reason: requestEvidence }))
+  assert(missing.reason.endsWith(path))
   const fallback = await decide(event, async () => ({ allow: false, reason: '密钥 password=do-not-display' }))
   assert(!fallback.reason.includes('do-not-display'))
   assert(/\p{Script=Han}/u.test(fallback.reason))
@@ -225,7 +233,7 @@ test('different command evidence preserves the same direct user context prefix',
     const result = await decide(event, async request => {
       const serialized = JSON.stringify(request)
       prefixes.push(serialized.slice(0, serialized.indexOf('"action":')))
-      assert.equal(request.agentContext.action.files[0].path, name)
+      assert.equal(request.agentContext.action.files[0].path, join(root, name))
       return approved
     })
     assert.equal(result.decision, 'auto_approve')
@@ -279,18 +287,21 @@ test('a native answer reaches the reviewer in execution history without a receip
   assert.equal(result.decision, 'auto_approve')
 })
 
-test('a recognized script needs file evidence before model review', async t => {
+test('a script invocation without attachments can reach the model for an evidence request', async t => {
   const { event, root } = fixture(t)
   writeFileSync(join(root, 'check.py'), 'print("fixture")\n')
   event.toolCall.args.CommandLine = 'python ./check.py'
-  const missing = await decide(event, async () => assert.fail('A script without evidence should not reach the model'))
+  const missing = await decide(event, async ({ agentContext: { action } }) => {
+    assert.equal(action.command, 'python ./check.py')
+    assert.deepEqual(action.files, [])
+    return { allow: false, reason: '请提供 check.py 的内容。' }
+  })
   assert.equal(missing.decision, 'deny')
-  assert.match(missing.reason, /ApprovalGuardFiles/)
+  assert.match(missing.reason, /请提供 check\.py 的内容/)
   assert.doesNotMatch(missing.reason, /ask_question|AGY-/)
   event.toolCall.args.toolSummary = 'Run the fixture | ApprovalGuardFiles: ["check.py"]'
   const result = await decide(event, async request => {
-    assert.equal(request.agentContext.action.scriptEvidence, 'provided')
-    assert.equal(request.agentContext.action.files[0].path, 'check.py')
+    assert.equal(request.agentContext.action.files[0].path, join(root, 'check.py'))
     return approved
   })
   assert.equal(result.decision, 'auto_approve')
@@ -308,14 +319,13 @@ test('a project can attach local file evidence by absolute or cross-directory re
   event.toolCall.args = { CommandLine: 'python ../check.py',
     toolSummary: 'Inspect the fixture | ApprovalGuardFiles: ' + JSON.stringify(['../check.py', note]) }
   const result = await decide(event, async ({ agentContext: { action } }) => {
-    assert.equal(action.scriptEvidence, 'provided')
-    assert.deepEqual(action.files, [{ path: '../check.py', text: 'print("fixture")\n' }, { path: note, text: 'Related project notes\n' }])
+    assert.deepEqual(action.files, [{ path: join(root, 'check.py'), text: 'print("fixture")\n' }, { path: note, text: 'Related project notes\n' }])
     return approved
   })
   assert.equal(result.decision, 'auto_approve')
 })
 
-test('a standalone script in Antigravity scratch can be reviewed with exact file evidence', async t => {
+test('a standalone compound command and its attachments reach the model without script matching', async t => {
   const { event, root } = fixture(t)
   const scratch = join(root, '.gemini', 'antigravity', 'brain', 'fixture', 'scratch')
   const script = join(scratch, 'inspect.py')
@@ -326,23 +336,34 @@ test('a standalone script in Antigravity scratch can be reviewed with exact file
   writeFileSync(note, 'related evidence\n')
   event.cwd = ''
   event.workspacePaths = []
-  event.toolCall.args.CommandLine = `python "${script}"`
+  const command = `python "${script}" | cat`
+  event.toolCall.args.CommandLine = command
   const attach = path => { event.toolCall.args.toolSummary = 'Inspect | ApprovalGuardFiles: ' + JSON.stringify([path]) }
-  let reviews = 0
+  attach(note)
+  const missing = await decide(event, async ({ agentContext: { action } }) => {
+    assert.equal(action.command, command)
+    assert.deepEqual(action.files, [{ path: note, text: 'related evidence\n' }])
+    return { allow: false, reason: '缺少实际运行的脚本内容。' }
+  })
+  assert.match(missing.reason, /缺少实际运行的脚本内容/)
+  attach(script)
   const review = async ({ agentContext: { action } }) => {
-    reviews += 1
     assert.equal(action.scope, 'standalone')
-    assert.equal(action.scriptEvidence, 'provided')
+    assert.equal(action.command, command)
     assert.deepEqual(action.files, [{ path: script, text }])
     return approved
   }
-  attach(note)
-  assert.match((await decide(event, review)).reason, /缺少将要执行的脚本内容/)
-  assert.equal(reviews, 0)
-  attach(script)
   assert.equal((await decide(event, review)).decision, 'auto_approve')
-  assert.equal(reviews, 1)
+  event.workspacePaths = [root]
+  const outside = await decide(event, async ({ agentContext: { action } }) => {
+    assert.equal(action.scope, 'outside-workspace')
+    assert.deepEqual(action.files, [{ path: script, text }])
+    return approved
+  })
+  assert.equal(outside.decision, 'auto_approve')
   assert.equal((await decide(event, async () => ({ allow: false, reason: '用户未授权这次检查。' }))).decision, 'deny')
+  event.workspacePaths = []
+  delete event.toolCall.args.toolSummary
   event.toolCall.args.CommandLine = 'echo CHECK > local.txt'
   assert.equal((await decide(event, async () => approved)).decision, 'deny')
 })

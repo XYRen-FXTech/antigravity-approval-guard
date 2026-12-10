@@ -14,7 +14,8 @@ Use absolute local paths or paths relative to the command's working directory.
 Use absolute paths if the working directory is unavailable. Files may be outside
 the project, including a script in Antigravity's scratch directory. Include up
 to four relevant files. Put the file list in `toolSummary`. Keep any required
-script path in `CommandLine`. Omit the suffix when there are no useful files.
+script path in `CommandLine`. For compound commands, attach the files needed
+to understand their effects. Omit the suffix when there are no useful files.
 Do not attach credentials, environment files, or files unrelated to the command.
 
 Address the refusal reason before retrying. For missing script or file evidence,

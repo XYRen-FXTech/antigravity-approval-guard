@@ -1,4 +1,3 @@
-import { extname, isAbsolute } from 'node:path'
 import { readTarget } from './workspace.js'
 
 function words(command) {
@@ -65,19 +64,4 @@ export function ordinaryRead(command, cwd) {
   if (!args?.length || args.length > 8 || args.some(path => !path || path.startsWith('-'))) return
   const files = args.map(path => readTarget(cwd, path))
   if (files.every(Boolean)) return files
-}
-
-const extensions = new Set(['.sh', '.bash', '.zsh', '.ps1', '.bat', '.cmd', '.py', '.mjs', '.cjs', '.js', '.ts', '.rb'])
-const interpreters = /^(?:bash|sh|zsh|fish|python(?:3(?:\.\d+)?)?|py|node|bun|deno|ruby|tsx)(?:\.exe)?$/i
-
-export function invokedScript(command) {
-  const parsed = words(command)
-  if (!parsed?.length) return
-  const [name, first, second] = parsed
-  let file
-  if (interpreters.test(name) && first && !first.startsWith('-')) file = first
-  else if (/^(?:powershell|pwsh)(?:\.exe)?$/i.test(name) && /^-file$/i.test(first)) file = second
-  else if (/^cmd(?:\.exe)?$/i.test(name) && /^\/c$/i.test(first)) file = second
-  else if (isAbsolute(name) || /^\.?[\\/]/.test(name)) file = name
-  if (file && extensions.has(extname(file).toLowerCase())) return file
 }
