@@ -1,14 +1,7 @@
 import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs'
-import { dirname, extname, isAbsolute, parse, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, parse, relative, resolve, sep } from 'node:path'
 
-const privateName = /secret|credential|password|passwd|token|^id_(?:rsa|ed25519)|\.(?:pem|key|p12|pfx|kdbx)$/i
-const privateDirectory = /^(?:\.aws|\.azure|\.codex|\.git|\.gnupg|\.kube|\.ssh)$/i
 const deviceName = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i
-const textExtension = new Set([
-  '.c', '.cpp', '.cs', '.css', '.go', '.h', '.html', '.java', '.js', '.json', '.jsx',
-  '.md', '.mjs', '.cjs', '.ps1', '.py', '.rb', '.rs', '.sh', '.sql', '.toml', '.ts', '.tsx',
-  '.txt', '.vue', '.xml', '.yaml', '.yml', '.log', '.csv', '.tsv', '.ini', '.rst', '.bash', '.zsh', '.bat', '.cmd',
-])
 
 export function hasLikelySecret(text) {
   return /-----BEGIN [^-]*PRIVATE KEY|https?:\/\/[^\/\s"'<>@]+@|\bauthorization\s*[:=]\s*["']?basic\s+\S+|\b(?:bearer\s+[\w.~+/=-]{12,}|(?:api[_-]?key|access[_-]?token|password|passwd|client[_-]?secret|private[_-]?key)["']?\s*[:=]\s*["']?\S+|(?:gh[pousr]_|github_pat_|sk-(?:proj-)?)[A-Za-z0-9_-]{16,})|--(?:password|token|api-key)(?:\s|=)\S/i.test(text)
@@ -21,19 +14,17 @@ function localPath(value) {
     && (sep === '\\' || !remainder.includes('\\'))
 }
 
-function safeParts(parts, allowHiddenDirectories) {
-  return parts.every((part, index) => (!part.startsWith('.')
-    || allowHiddenDirectories && index < parts.length - 1 && !privateDirectory.test(part))
-    && !/[. ]$/.test(part) && !deviceName.test(part) && !privateName.test(part))
+function safeParts(parts) {
+  return parts.every(part => part !== '..' && (sep !== '\\' || !/[. ]$/.test(part) && !deviceName.test(part)))
 }
 
-export function scopedPath(root, base, requested, allowHiddenDirectories = false) {
+function scopedPath(root, base, requested) {
   if (!localPath(root) || !localPath(requested)) return
   const operand = requested.replace(/^[A-Za-z]:[\\/]/, '')
-  if (!safeParts(operand.split(/[\\/]/).filter(part => part && part !== '.'), allowHiddenDirectories)) return
+  if (!safeParts(operand.split(/[\\/]/).filter(part => part && part !== '.'))) return
   const path = resolve(base, requested)
   const segments = relative(root, path).split(sep).filter(Boolean)
-  if (!isAbsolute(root) || isAbsolute(relative(root, path)) || !safeParts(segments, allowHiddenDirectories)) return
+  if (!isAbsolute(root) || isAbsolute(relative(root, path)) || !safeParts(segments)) return
   try {
     if (relative(root, realpathSync(root)) !== '') return
     let current = root
@@ -65,13 +56,7 @@ export function workspaceScope(event) {
   }
 }
 
-export function textFile(entry, maxBytes = Infinity) {
-  if (!entry?.info.isFile() || entry.info.nlink !== 1 || entry.info.size > maxBytes) return false
-  return textExtension.has(extname(entry.path).toLowerCase())
-    || /^(?:readme|license|changelog|makefile|dockerfile)$/i.test(entry.path.split(sep).at(-1))
-}
-
-function localFileEntry(cwd, requested, allowHiddenDirectories = false) {
+function localFileEntry(cwd, requested) {
   if (!localPath(requested)) return
   try {
     let base = cwd
@@ -87,15 +72,10 @@ function localFileEntry(cwd, requested, allowHiddenDirectories = false) {
     if (parts.includes('..')) return
     const path = resolve(base, requested)
     const root = parse(path).root
-    return scopedPath(root, root, path, allowHiddenDirectories)
+    return scopedPath(root, root, path)
   } catch {
     return undefined
   }
-}
-
-export function readTarget(cwd, requested) {
-  const entry = localFileEntry(cwd, requested)
-  if (textFile(entry, 256 * 1024)) return entry.path
 }
 
 function sameFile(a, b) {
@@ -107,7 +87,7 @@ export function fileToolPath(value) {
   const root = parse(value).root
   if (sep === '\\' && !/^[A-Za-z]:[\\/]$/.test(root)) return
   const parts = value.slice(root.length).split(/[\\/]/).filter(Boolean)
-  if (parts.some(part => /[. ]$/.test(part) || deviceName.test(part))) return
+  if (!safeParts(parts.filter(part => part !== '.'))) return
   return resolve(value)
 }
 
@@ -146,8 +126,8 @@ export function fileToolTarget(path, canCreate) {
 export class EvidenceSizeError extends Error {}
 
 export function readEvidence(cwd, requested, remainingBytes) {
-  const entry = localFileEntry(cwd, requested, true)
-  if (!textFile(entry) || hasLikelySecret(requested)) throw new Error('Unsupported evidence file')
+  const entry = localFileEntry(cwd, requested)
+  if (!entry?.info.isFile() || entry.info.nlink !== 1 || hasLikelySecret(requested)) throw new Error('Unsupported evidence file')
   const { path, info } = entry
   if (info.size > remainingBytes) throw new EvidenceSizeError('Attached files exceed the evidence budget')
   const file = openSync(path, 'r')
@@ -164,7 +144,7 @@ export function readEvidence(cwd, requested, remainingBytes) {
       size: read,
       unchanged() {
         try {
-          const current = localFileEntry(cwd, requested, true)
+          const current = localFileEntry(cwd, requested)
           return current?.path === path && sameFile(info, current.info)
         } catch {
           return false

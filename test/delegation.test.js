@@ -27,7 +27,7 @@ function fixture(t) {
   }
   const delegation = (id, text) => [
     { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'invoke_subagent', args: { Prompt: text } }] },
-    { type: 'GENERIC', content: `Created At: ${time}\nCompleted At: ${time}\nCreated the following subagent:\n${JSON.stringify({
+    { type: 'GENERIC', content: `已创建子 Agent\n${JSON.stringify({
       conversationId: id, logAbsoluteUri: pathToFileURL(log(id)).href, workspaceUris: [pathToFileURL(workspace).href],
     }, null, 2)}` },
   ]
@@ -71,13 +71,13 @@ test('root native answers are bounded by the attempt time even before the transc
   const { home, rootId, childId, transcript, delegation, event } = fixture(t)
   transcript(rootId, delegation(childId, 'Validate the package.'))
   transcript(childId, [])
-  for (const [stepIdx, timestamp] of [[8, time], [9, '2099-01-01T00:00:00Z']]) {
-    recordAsk({ ...event, conversationId: rootId, stepIdx, hookEventName: 'PostToolUse',
-      toolCall: { name: 'ask_question', args: { questions: [{ question: 'Run tests?' }] } },
-      result: `Completed At: ${timestamp}\nA1: Run tests` }, { home })
-  }
+  recordAsk({ ...event, conversationId: rootId, stepIdx: 8, hookEventName: 'PostToolUse',
+    toolCall: { name: 'ask_question', args: { questions: [{ question: 'Run tests?' }] } },
+    result: 'Run tests' }, { home })
   const result = await resolveDelegation(event, new Date().toISOString(), home)
-  assert.deepEqual(result.answers.map(answer => [answer.source, answer.answered, answer.timestamp]), [['native', true, time]])
+  assert.deepEqual(result.answers.map(answer => [answer.source, answer.result]), [['native', 'Run tests']])
+  const beforeAsk = new Date(Date.parse(result.answers[0].timestamp) - 1).toISOString()
+  assert.deepEqual((await resolveDelegation(event, beforeAsk, home)).answers, [])
 })
 
 test('a child command outside the recorded workspace stays blocked before review', async t => {

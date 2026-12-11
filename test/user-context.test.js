@@ -6,6 +6,13 @@ import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { contextLimits, userContext } from '../src/user-context.js'
 
+test('a sensitive latest hook message is represented as a gap', async () => {
+  const event = { conversationId: 'fixture', rootConversationId: 'fixture', stepIdx: 1,
+    lastUserInput: 'api_key=' + 'x'.repeat(24) }
+  assert.deepEqual(await userContext(event), { summary: undefined,
+    messages: [{ timestamp: null, text: null }], historyIncomplete: true })
+})
+
 function fixture(t) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'approval-history-test-')))
   t.after(() => rmSync(home, { recursive: true, force: true }))

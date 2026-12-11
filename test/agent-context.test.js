@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -34,7 +34,8 @@ test('project tool calls, retain explicit summaries and complete native question
   const questions = [{ question: 'Which branch?', options: ['main', 'dev'], is_multi_select: false }]
   add({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'ask_question', args: { questions } }] })
   const stepIdx = add({ type: 'GENERIC', content: 'Host result' })
-  const result = 'Created At: 2025-01-01T00:00:00Z\nCompleted At: 2025-01-01T00:00:02Z\nA1: main'
+  const result = 'A1: main'
+  const before = Date.now()
   recordAsk({ ...event, stepIdx, hookEventName: 'PostToolUse',
     toolCall: { name: 'ask_question', args: { questions } }, result }, options)
 
@@ -42,13 +43,12 @@ test('project tool calls, retain explicit summaries and complete native question
   assert.deepEqual(history.map(item => item.summary ?? item.tool), ['Reviewed the configuration.', 'read_file', 'run_command', 'ask_question'])
   assert.deepEqual(history[1].parameters, { Path: 'config.json', StartLine: 4 })
   assert.equal(history[1].status, 'done')
-  assert.deepEqual(history[2].parameters, { Cwd: 'project', executable: 'git' })
+  assert.deepEqual(history[2].parameters, { Cwd: 'project' })
   assert.equal(history[2].status, 'failed')
   assert.deepEqual(history[3].questions, questions)
   assert.equal(history[3].result, result)
-  assert.equal(history[3].timestamp, '2025-01-01T00:00:02Z')
+  assert(Date.parse(history[3].timestamp) >= before)
   assert.equal(history[3].source, 'native')
-  assert.equal(history[3].answered, true)
   assert.doesNotMatch(JSON.stringify(history), /RAW_FILE_OUTPUT|RAW_TERMINAL_OUTPUT|git push origin main|not visible/)
 })
 
@@ -59,8 +59,22 @@ test('an answer inferred from the transcript carries context without verified us
   add({ type: 'GENERIC', content: 'Created At: 2025-01-01T00:00:00Z\nCompleted At: 2025-01-01T00:00:02Z\nA1: main' })
   const [entry] = await agentHistory(event, options)
   assert.equal(entry.source, 'transcript')
-  assert.equal(entry.answered, false)
   assert.deepEqual(entry.questions, questions)
+})
+
+test('a saved native answer from the old parser is recovered with its original hook timestamp', async t => {
+  const { event, options } = fixture(t)
+  const key = createHash('sha256').update(event.conversationId).digest('hex')
+  const storage = join(options.store, 'ask-history', key)
+  mkdirSync(storage, { recursive: true })
+  const answer = { step: 7, timestamp: '2025-01-01T00:00:02Z', source: 'native', answered: false,
+    questions: [{ question: 'Build now?' }], result: 'I confirm the build.' }
+  writeFileSync(join(storage, '7.json'), JSON.stringify(answer))
+  const [entry] = await agentHistory(event, options)
+  assert.equal(entry.source, 'native')
+  assert.equal(entry.timestamp, answer.timestamp)
+  assert.equal(entry.result, answer.result)
+  assert.equal(Object.hasOwn(entry, 'answered'), false)
 })
 
 test('native status updates expose a file-access reason only when the Agent supplies one explicitly', async t => {

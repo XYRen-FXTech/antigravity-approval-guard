@@ -73,13 +73,11 @@ test('file changes between review and the returned decision return a denial', as
 
 test('private files, ambiguous paths and suspicious input are kept out of review', async t => {
   const { event, root } = fixture(t)
-  writeFileSync(join(root, '.env'), 'PLACEHOLDER=test\n')
-  const protectedDirectory = join(root, '.ssh')
-  mkdirSync(protectedDirectory)
-  writeFileSync(join(protectedDirectory, 'notes.txt'), 'fixture\n')
+  writeFileSync(join(root, '.env'), 'api_key=' + 'x'.repeat(24) + '\n')
+  writeFileSync(join(root, 'not-text.md'), Buffer.from([0xff, 0xfe, 0x00]))
   let reviews = 0
   const review = async () => { reviews += 1; return approved }
-  for (const name of ['.env', '.ssh/notes.txt', 'C:relative.txt']) {
+  for (const name of ['.env', 'not-text.md', 'C:relative.txt']) {
     event.toolCall.args = {
       CommandLine: 'whoami',
       toolSummary: 'Check | ApprovalGuardFiles: ' + JSON.stringify([name]),
@@ -131,19 +129,23 @@ test('a standalone public documentation retrieval can pass independent review', 
   assert.equal(result.decision, 'auto_approve')
 })
 
-test('standalone approvals do not expand to local writes, uploads, internal URLs, or command interpolation', async t => {
+test('standalone complex commands are sent intact and honor the reviewer decision', async t => {
   const { event } = fixture(t)
   event.workspacePaths = []
   event.cwd = ''
   for (const command of [
-    'curl.exe -sL -o saved.md https://antigravity.google/docs/models.md',
-    'curl.exe -sL -d @data.txt https://antigravity.google/docs/models.md',
-    'curl.exe -sL https://host.internal/data',
-    'curl.exe -sL https://example.com/%PAYLOAD%',
+    'printf "%s\\n" "$(Get-Date)" | Out-String',
     'echo CHECK > local.txt',
   ]) {
     event.toolCall.args.CommandLine = command
-    assert.equal((await decide(event, async () => approved)).decision, 'deny')
+    const decision = await decide(event, async ({ agentContext: { action } }) => {
+      assert.equal(action.command, command)
+      assert.deepEqual(action.files, [])
+      return approved
+    })
+    assert.equal(decision.decision, 'auto_approve')
+    assert.equal((await decide(event, async () => ({ allow: false, reason: 'Insufficient user authorization.' }))).reason,
+      'Approval Guard · Insufficient user authorization.')
   }
   event.toolCall.args.toolSummary = '本地证据 | ApprovalGuardFiles: ["a.txt"]'
   let called = false
@@ -168,7 +170,7 @@ test('show the reviewer’s Chinese reason and use a Chinese fallback on missing
   assert(/\p{Script=Han}/u.test(fallback.reason))
 })
 
-test('standalone and cross-directory reads send verified ordinary paths without file contents', async t => {
+test('cross-directory shell commands forward paths and new tool arguments without parsing them', async t => {
   const { event, root } = fixture(t)
   const project = join(root, 'project')
   const report = join(root, 'separate report.txt')
@@ -176,49 +178,33 @@ test('standalone and cross-directory reads send verified ordinary paths without 
   writeFileSync(report, 'fixture body\n')
   event.cwd = project
   event.workspacePaths = [project]
-  const review = async request => {
-    assert.deepEqual(request.agentContext.action.verifiedReadTargets, [report])
-    assert.deepEqual(request.agentContext.action.files, [])
-    return approved
-  }
-  event.toolCall.args.CommandLine = 'cat "../separate report.txt"'
-  assert.equal((await decide(event, review)).decision, 'auto_approve')
-
-  event.cwd = ''
-  event.workspacePaths = []
-  event.toolCall.args.CommandLine = `cat "${report}"`
-  assert.equal((await decide(event, review)).decision, 'auto_approve')
-  const hidden = join(root, '.env.txt')
-  writeFileSync(hidden, 'fixture value\n')
-  for (const command of [`cat "${hidden}"`, `cat "${report}" > output.txt`, 'cat "*.txt"']) {
-    event.toolCall.args.CommandLine = command
-    assert.equal((await decide(event, async () => approved)).decision, 'deny')
-  }
-})
-
-test('PowerShell can read a related external file with literal options in any order', { skip: process.platform !== 'win32' }, async t => {
-  const { event, root } = fixture(t)
-  const external = join(root, 'neighbor')
-  const project = join(root, 'project')
-  mkdirSync(external)
-  mkdirSync(project)
-  const report = join(external, 'config help.md')
-  writeFileSync(report, 'fixture text\n')
-  event.cwd = external
-  event.workspacePaths = [project]
-  event.lastUserInput = '请了解邻近项目的配置约定。'
-  event.toolCall.args.CommandLine = 'Get-Content -Raw -Encoding UTF8 -Path "config help.md"'
+  event.cwd = root
+  const command = `Get-Content -Raw -Encoding UTF8 -Path "${report}" | Select-Object -First 3`
+  event.toolCall.args = { CommandLine: command, NotificationTimeoutSeconds: 30, FutureArgument: 'fixture' }
   const result = await decide(event, async ({ agentContext: { action } }) => {
-    assert.deepEqual(action.verifiedReadTargets, [report])
+    assert.equal(action.command, command)
+    assert.equal(action.cwd, root)
+    assert.deepEqual(action.files, [])
     assert.equal(action.scope, 'outside-workspace')
+    assert.equal(action.toolArguments.NotificationTimeoutSeconds, 30)
+    assert.equal(action.toolArguments.FutureArgument, 'fixture')
     return approved
   })
   assert.equal(result.decision, 'auto_approve')
-  for (const command of ['Get-Content -Path "config help.md" -Encoding unknown',
-    'Get-Content -Path "config help.md" -Stream data', 'Get-Content -Path "*.md"']) {
-    event.toolCall.args.CommandLine = command
-    assert.equal((await decide(event, async () => approved)).decision, 'deny')
-  }
+})
+
+test('the evidence budget accepts ordinary UTF-8 files regardless of extension or name', async t => {
+  const { event, root } = fixture(t)
+  const names = ['game.csproj', 'scene.gd', 'blank-extension', '.config', 'tokenizer.data']
+  const text = '<Project />\n'
+  for (const name of names) writeFileSync(join(root, name), text)
+  event.toolCall.args = { CommandLine: 'dotnet build game.csproj',
+    toolSummary: 'Build the project | ApprovalGuardFiles: ' + JSON.stringify(names) }
+  const result = await decide(event, async ({ agentContext: { action } }) => {
+    assert.deepEqual(action.files, names.map(name => ({ path: join(root, name), text })))
+    return approved
+  })
+  assert.equal(result.decision, 'auto_approve')
 })
 
 test('different command evidence preserves the same direct user context prefix', async t => {
@@ -280,7 +266,7 @@ test('the serialized review budget drops old execution history before touching a
   writeFileSync(join(root, 'fixture.txt'), text)
   event.toolCall.args = { CommandLine: 'whoami', toolSummary: 'Check | ApprovalGuardFiles: ["fixture.txt"]' }
   const user = { messages: [{ text: 'x'.repeat(45 * 1024) }] }
-  const latest = { tool: 'ask_question', source: 'native', answered: true, result: 'Confirm test' }
+  const latest = { tool: 'ask_question', source: 'native', result: 'Confirm test' }
   const history = Array.from({ length: 11 }, (_, index) => ({ summary: `${index}:`.padEnd(10 * 1024, 'x') })).concat(latest)
   const result = await decide(event, async request => {
     const input = reviewInput(request)
@@ -310,6 +296,8 @@ test('a native answer reaches the reviewer in execution history without a receip
   const missing = await decide(event, async () => ({ allow: false, reason: '请确认是否允许推送。' }))
   assert.equal(missing.decision, 'deny')
   assert.equal(missing.reason, 'Approval Guard · 请确认是否允许推送。')
+  delete event.lastUserInput
+  const before = Date.now()
   recordAsk({
     ...event,
     hookEventName: 'PostToolUse',
@@ -318,18 +306,17 @@ test('a native answer reaches the reviewer in execution history without a receip
     toolCall: { name: 'ask_question', args: { questions: [{
       question, is_multi_select: false, options: ['批准单次推送', '暂不推送'],
     }] } },
-    result: 'Created At: 2025-01-01T00:00:00Z\nCompleted At: 2025-01-01T00:00:03Z\nA1: 批准单次推送',
+    result: '批准单次推送。',
   }, options)
   const result = await decide(event, async ({ userContext, agentContext }) => {
-    assert(!JSON.stringify(userContext).includes(question))
+    assert.deepEqual(userContext.messages, [])
     assert.equal(agentContext.action.intent, 'Checkpoint the reviewed changes')
     assert.equal(agentContext.history.length, 1)
     const answer = agentContext.history[0]
     assert.equal(answer.source, 'native')
-    assert.equal(answer.answered, true)
     assert.equal(answer.questions[0].question, question)
-    assert.match(answer.result, /A1: 批准单次推送/)
-    assert.equal(answer.timestamp, '2025-01-01T00:00:03Z')
+    assert.equal(answer.result, '批准单次推送。')
+    assert(Date.parse(answer.timestamp) >= before)
     return approved
   }, undefined, input => agentHistory(input, options))
   assert.equal(result.decision, 'auto_approve')
@@ -410,10 +397,6 @@ test('a standalone compound command and its attachments reach the model without 
   })
   assert.equal(outside.decision, 'auto_approve')
   assert.equal((await decide(event, async () => ({ allow: false, reason: '用户未授权这次检查。' }))).decision, 'deny')
-  event.workspacePaths = []
-  delete event.toolCall.args.toolSummary
-  event.toolCall.args.CommandLine = 'echo CHECK > local.txt'
-  assert.equal((await decide(event, async () => approved)).decision, 'deny')
 })
 
 test('a model refusal for missing script evidence only requests evidence', async t => {

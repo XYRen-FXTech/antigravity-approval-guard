@@ -9,7 +9,6 @@ import { hasLikelySecret } from './workspace.js'
 export const agentLimits = { maximum: 120 * 1024, retained: 50 * 1024 }
 const bytes = value => Buffer.byteLength(JSON.stringify(value))
 const metadataKeys = new Set(['path', 'paths', 'cwd', 'startline', 'endline', 'workspace', 'directory', 'directories', 'action', 'url', 'uri', 'query'])
-const completionTime = /^Completed At: ([^\r\n]+)/m
 
 function askDirectory(event, home, store) {
   const key = createHash('sha256').update(event.conversationId).digest('hex')
@@ -17,20 +16,15 @@ function askDirectory(event, home, store) {
 }
 
 function askEntry(step, time, questions, result, source) {
-  if (!Array.isArray(questions) || typeof result !== 'string') return
-  const answered = source === 'native' && timestamp(completionTime.exec(result)?.[1]) !== null
-    && /^A[1-9]\d*:[ \t]*\S/m.test(result)
-  const entry = { step, timestamp: time, tool: 'ask_question', status: 'done', source, answered, questions, result }
+  if (result == null || typeof result === 'string' && !result.trim()) return
+  const entry = { step, timestamp: time, tool: 'ask_question', status: 'done', source, questions, result }
   if (bytes(entry) <= agentLimits.maximum && !hasLikelySecret(JSON.stringify(entry))) return entry
 }
 
 export function recordAsk(event, options = {}) {
   if (!directUser(event) || event.hookEventName !== 'PostToolUse' || event.toolCall?.name !== 'ask_question'
     || !Number.isSafeInteger(event.stepIdx) || event.stepIdx < 0 || ![undefined, '', false].includes(event.error)) return
-  const result = event.result
-  if (typeof result !== 'string') return
-  const time = timestamp(completionTime.exec(result)?.[1]) ?? new Date().toISOString()
-  const entry = askEntry(event.stepIdx, time, event.toolCall.args?.questions, result, 'native')
+  const entry = askEntry(event.stepIdx, new Date().toISOString(), event.toolCall.args?.questions, event.result, 'native')
   if (!entry) return
   try {
     const path = askDirectory(event, options.home ?? homedir(), options.store)
@@ -44,10 +38,13 @@ function nativeAsks(event, home, store) {
   try {
     const path = askDirectory(event, home, store)
     for (const file of readdirSync(path)) {
-      if (!/^\d+\.json$/.test(file) || Number.parseInt(file, 10) >= event.stepIdx) continue
+      const step = Number.parseInt(file, 10)
+      if (!/^\d+\.json$/.test(file) || step >= event.stepIdx) continue
       try {
         const value = JSON.parse(readFileSync(join(path, file), 'utf8'))
-        const entry = askEntry(Number.parseInt(file, 10), timestamp(value.timestamp), value.questions, value.result, 'native')
+        const time = timestamp(value.timestamp)
+        if (value.source !== 'native' || value.step !== step || !time) continue
+        const entry = askEntry(step, time, value.questions, value.result, 'native')
         if (entry) entries.set(entry.step, entry)
       } catch {}
     }
@@ -75,9 +72,6 @@ function toolMetadata({ name, args }) {
     .map(([name, value]) => [name, shortValue(value)]).filter(([, value]) => value !== undefined)
   const reason = name === 'update_focus' && fileAccessReason(args?.focus)
   if (reason) selected.push(['fileAccessReason', reason])
-  const executable = typeof args?.CommandLine === 'string'
-    ? /^\s*([a-z][a-z0-9._-]{0,63})(?=\s|$)/i.exec(args.CommandLine)?.[1] : undefined
-  if (executable) selected.push(['executable', executable])
   return Object.fromEntries(selected)
 }
 
@@ -92,8 +86,7 @@ function finishBatch(batch, results, asks, emit) {
     if (typeof call?.name !== 'string' || !/^[a-z0-9_-]{1,96}$/i.test(call.name)) continue
     if (call.name === 'ask_question') {
       const result = calls.length === 1 && results.length === 1 ? results[0] : undefined
-      if (result?.status === 'DONE' && typeof result.content === 'string'
-        && completionTime.test(result.content) && /^A\d+:/m.test(result.content) && !asks.has(result.step_index)) {
+      if (result?.status === 'DONE' && !result.truncated_fields?.includes('content') && !asks.has(result.step_index)) {
         const entry = askEntry(result.step_index, timestamp(result.created_at), call.args?.questions, result.content, 'transcript')
         if (entry) emit(entry)
       }
@@ -151,8 +144,8 @@ export async function agentHistory(event, options = {}) {
 export function rootAnswers(event, attemptedAt, home = homedir()) {
   if (!directUser(event)) return []
   // A native answer can be recorded before the root transcript flushes its result.
-  const answers = [...nativeAsks({ ...event, stepIdx: Infinity }, home).values()].filter(entry => entry.answered
-    && entry.timestamp && Date.parse(entry.timestamp) <= Date.parse(attemptedAt)).sort((a, b) => a.step - b.step)
+  const answers = [...nativeAsks({ ...event, stepIdx: Infinity }, home).values()]
+    .filter(entry => Date.parse(entry.timestamp) <= Date.parse(attemptedAt)).sort((a, b) => a.step - b.step)
   let size = 2
   const recent = []
   for (const { step, ...entry } of answers.reverse()) {

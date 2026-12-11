@@ -6,16 +6,14 @@ import { conversationTranscript, timestamp, transcriptEntries, transcriptLocatio
 import { hasLikelySecret } from './workspace.js'
 
 function childLink(call, result, home, surface) {
-  if (call?.name !== 'invoke_subagent' || result.status !== 'DONE' || typeof result.content !== 'string'
-    || result.truncated_fields?.includes('content')) return
-  const match = /^Created the following subagent:[ \t]*\r?\n(\{[\s\S]*?^\})/m.exec(result.content)
-  if (!match) return
+  if (call?.name !== 'invoke_subagent' || result.status !== 'DONE' || result.truncated_fields?.includes('content')) return
   try {
-    const child = JSON.parse(match[1])
+    const content = result.content
+    const child = typeof content === 'string' ? JSON.parse(content.slice(content.indexOf('{'), content.lastIndexOf('}') + 1)) : content
     const path = conversationTranscript(home, surface, child.conversationId)
     if (!path || relative(fileURLToPath(child.logAbsoluteUri), path) !== '' || !Array.isArray(child.workspaceUris)) return
     const args = Array.isArray(call.args?.Subagents) ? call.args.Subagents.length === 1 && call.args.Subagents[0] : call.args
-    if (typeof args?.Prompt !== 'string' || !args.Prompt.trim() || Buffer.byteLength(args.Prompt) > 6000 || hasLikelySecret(args.Prompt)) return
+    if (typeof args?.Prompt !== 'string' || !args.Prompt.trim() || hasLikelySecret(args.Prompt)) return
     return { id: child.conversationId, path, workspaces: child.workspaceUris.map(uri => fileURLToPath(uri)),
       task: { timestamp: timestamp(result.created_at), description: args.Prompt } }
   } catch {}

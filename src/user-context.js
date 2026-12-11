@@ -9,7 +9,15 @@ import { hasLikelySecret } from './workspace.js'
 export const contextLimits = { maximum: 100 * 1024, trigger: 48 * 1024, summary: 10 * 1024 }
 const bytes = value => Buffer.byteLength(JSON.stringify(value))
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
-const latest = event => [event.stepIdx, { timestamp: null, text: event.lastUserInput }]
+
+function originalText(text) {
+  return typeof text === 'string' && text.trim() && bytes(text) <= contextLimits.maximum - 128 && !hasLikelySecret(text) ? text : null
+}
+
+function latestUserMessage(event) {
+  if (typeof event.lastUserInput !== 'string' || !event.lastUserInput.trim()) return []
+  return [[event.stepIdx, { timestamp: null, text: originalText(event.lastUserInput) }]]
+}
 
 async function userMessages(event, path) {
   const records = new Map()
@@ -17,17 +25,18 @@ async function userMessages(event, path) {
   for await (const entry of transcriptEntries(path, event.stepIdx, line => line.includes('USER_EXPLICIT'))) {
     if (!entry) { incomplete = true; continue }
     if (entry.source !== 'USER_EXPLICIT' || entry.type !== 'USER_INPUT' || entry.status !== 'DONE') continue
-    const text = entry.content
-    const valid = typeof text === 'string' && text.trim() && !entry.truncated_fields?.includes('content')
-      && bytes(text) <= contextLimits.maximum && !hasLikelySecret(text)
-    if (!valid) incomplete = true
-    records.set(entry.step_index, { timestamp: timestamp(entry.created_at), text: valid ? text : null })
+    const text = entry.truncated_fields?.includes('content') ? null : originalText(entry.content)
+    if (text === null) incomplete = true
+    records.set(entry.step_index, { timestamp: timestamp(entry.created_at), text })
   }
   const messages = [...records].sort(([a], [b]) => a - b)
   const last = messages.at(-1)
-  if (typeof event.lastUserInput === 'string' && event.lastUserInput.trim()) {
-    if (last?.[1].text?.trim() === event.lastUserInput.trim()) last[1].text = event.lastUserInput
-    else messages.push(latest(event))
+  const [latest] = latestUserMessage(event)
+  if (latest) {
+    const text = latest[1].text
+    if (text === null) incomplete = true
+    if (text !== null && last?.[1].text?.trim() === text.trim()) last[1].text = text
+    else messages.push(latest)
   }
   return { messages, incomplete }
 }
@@ -77,11 +86,12 @@ function save(file, value) {
 export async function userContext(event, compact, options = {}) {
   const home = options.home ?? homedir()
   const limits = options.limits ?? contextLimits
-  const fallbackLatest = typeof event.lastUserInput === 'string' && event.lastUserInput.trim() ? [latest(event)] : []
-  if (!directUser(event)) return compose('', fallbackLatest, false)
+  const fallbackLatest = latestUserMessage(event)
+  const fallbackIncomplete = fallbackLatest.some(([, entry]) => entry.text === null)
+  if (!directUser(event)) return compose('', fallbackLatest, fallbackIncomplete)
   try {
     const path = transcriptPath(event, home)
-    if (!path) return compose('', fallbackLatest, false)
+    if (!path) return compose('', fallbackLatest, fallbackIncomplete)
     const { messages, incomplete } = await userMessages(event, path)
     const root = options.store ?? join(process.env.PLUGIN_DATA || join(home, '.gemini', 'approval-guard'), 'user-context')
     const file = join(root, hash(path) + '.json')
