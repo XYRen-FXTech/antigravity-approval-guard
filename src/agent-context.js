@@ -61,9 +61,20 @@ function shortValue(value) {
   if (Array.isArray(value)) return value.slice(0, 8).map(item => Array.isArray(item) ? undefined : shortValue(item)).filter(item => item !== undefined)
 }
 
-function toolMetadata(args) {
+function fileAccessReason(focus) {
+  const prefix = 'ApprovalGuardReason: '
+  if (typeof focus !== 'string') return
+  try {
+    const text = focus.startsWith('"') ? JSON.parse(focus) : focus
+    if (typeof text === 'string' && text.startsWith(prefix)) return shortValue(text.slice(prefix.length).trim())
+  } catch {}
+}
+
+function toolMetadata({ name, args }) {
   const selected = Object.entries(args ?? {}).filter(([name]) => metadataKeys.has(name.toLowerCase()))
     .map(([name, value]) => [name, shortValue(value)]).filter(([, value]) => value !== undefined)
+  const reason = name === 'update_focus' && fileAccessReason(args?.focus)
+  if (reason) selected.push(['fileAccessReason', reason])
   const executable = typeof args?.CommandLine === 'string'
     ? /^\s*([a-z][a-z0-9._-]{0,63})(?=\s|$)/i.exec(args.CommandLine)?.[1] : undefined
   if (executable) selected.push(['executable', executable])
@@ -89,7 +100,7 @@ function finishBatch(batch, results, asks, emit) {
       continue
     }
     emit({ step: batch.step_index, timestamp: timestamp(batch.created_at), tool: call.name,
-      parameters: toolMetadata(call.args), status: state ?? 'unknown' })
+      parameters: toolMetadata(call), status: state ?? 'unknown' })
   }
 }
 

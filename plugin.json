@@ -2,6 +2,6 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "antigravity-approval-guard",
   "displayName": "Approval Guard",
-  "description": "Review terminal commands with local rules, an independent Antigravity reviewer, and native user answers.",
-  "version": "0.5.3"
+  "description": "Review terminal commands and non-workspace file access using an independent Antigravity reviewer and native user answers.",
+  "version": "0.6.0"
 }

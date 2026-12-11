@@ -430,3 +430,61 @@ test('a model can approve a scoped command with only its allow field', async t =
   event.toolCall.args.CommandLine = 'git push origin main'
   assert.equal((await decide(event, async () => ({ allow: true }))).decision, 'auto_approve')
 })
+
+test('native file operations in the active workspace and ask_question stay with Antigravity', async t => {
+  const { event, root } = fixture(t)
+  let reviews = 0
+  const reviewer = async () => { reviews += 1; return approved }
+  for (const name of ['read_file', 'write_file', 'edit_file', 'ask_question']) {
+    event.toolCall = { name, args: { Path: join(root, 'workspace-file.txt') } }
+    assert.equal((await decide(event, reviewer)).decision, 'allow')
+  }
+  assert.equal(reviews, 0)
+})
+
+test('outside native file calls preserve user evidence and omit file text and edit contents', async t => {
+  const { event, root } = fixture(t)
+  const workspace = join(root, 'project')
+  const target = join(root, 'external.txt')
+  mkdirSync(workspace)
+  writeFileSync(target, 'Existing file body stays local.')
+  event.cwd = workspace
+  event.workspacePaths = [workspace]
+  const history = [{ tool: 'update_focus', parameters: { fileAccessReason: `${target} — user requested a comparison.` } }]
+  for (const [name, operation] of [['read_file', 'read'], ['write_file', 'write'], ['edit_file', 'edit']]) {
+    event.toolCall = { name, args: { Path: target, Overwrite: true, Content: 'omitted body', Target: 'omitted target', Replacement: 'omitted replacement' } }
+    const result = await decide(event, async request => {
+      const { action } = request.agentContext
+      assert.equal(action.path, target)
+      assert.equal(action.operation, operation)
+      assert.equal(action.scope, 'outside-workspace')
+      assert.equal(action.overwrite, operation === 'write' ? true : undefined)
+      assert.deepEqual(action.files, [])
+      assert.deepEqual(request.userContext.messages, [{ timestamp: null, text: event.lastUserInput }])
+      assert.deepEqual(request.agentContext.history, history)
+      assert.doesNotMatch(JSON.stringify(action), /Existing file body|omitted body|omitted target|omitted replacement/)
+      return approved
+    }, undefined, async () => history)
+    assert.equal(result.decision, 'auto_approve')
+  }
+})
+
+test('a native file refusal is returned to the calling Agent, and a changed target cannot be approved', async t => {
+  const { event, root } = fixture(t)
+  event.workspacePaths = []
+  const path = join(root, 'new-directory', 'file.txt')
+  event.toolCall = { name: 'write_file', args: { Path: path, Content: 'new file' } }
+  const reason = '用户只授权读取该路径，请确认是否允许写入。'
+  assert.deepEqual(await decide(event, async ({ agentContext: { action } }) => {
+    assert.equal(action.targetExists, false)
+    assert.equal(action.scope, 'standalone')
+    return { allow: false, reason }
+  }), { decision: 'deny', reason: 'Approval Guard · ' + reason })
+  const changed = await decide(event, async () => {
+    mkdirSync(join(root, 'new-directory'))
+    writeFileSync(path, 'another process created this file')
+    return approved
+  })
+  assert.equal(changed.decision, 'deny')
+  assert.match(changed.reason, /发生变化/)
+})

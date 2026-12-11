@@ -1,3 +1,4 @@
+import { isAbsolute, relative, sep } from 'node:path'
 import { agentHistory } from './agent-context.js'
 import { ordinaryRead } from './command-evidence.js'
 import { resolveDelegation } from './delegation.js'
@@ -6,7 +7,7 @@ import { reviewInput } from './reviewer.js'
 import { standaloneReadOnly } from './standalone.js'
 import { directUser } from './user-authorization.js'
 import { contextLimits, userContext } from './user-context.js'
-import { EvidenceSizeError, hasLikelySecret, readEvidence, workspaceScope } from './workspace.js'
+import { EvidenceSizeError, fileToolPath, fileToolTarget, hasLikelySecret, readEvidence, workspaceScope } from './workspace.js'
 
 const knownArgs = new Set([
   'CommandLine', 'Cwd', 'WaitMsBeforeAsync', 'toolSummary', 'IsDaemon',
@@ -15,6 +16,7 @@ const knownArgs = new Set([
 const reject = reason => ({ decision: 'deny', reason: 'Approval Guard · ' + reason })
 const approve = reason => ({ decision: 'auto_approve', reason: 'Approval Guard · ' + reason })
 const filesMarker = ' | ApprovalGuardFiles: '
+const fileOperations = new Map([['read_file', 'read'], ['write_file', 'write'], ['edit_file', 'edit']])
 const evidenceLimit = 75 * 1024
 // The CLI clips long individual turns before sending them to the model.
 const reviewLimit = 176 * 1024
@@ -70,10 +72,66 @@ function fitReviewHistory(request) {
   return true
 }
 
-export async function decide(event, review, loadContext = userContext, loadHistory = agentHistory, loadDelegation = resolveDelegation) {
-  if (event?.hookEventName !== 'PreToolUse' || event.toolCall?.name !== 'run_command') {
-    return { decision: 'allow' }
+function unverifiedUser(event, primary) {
+  return primary && (typeof event.lastUserInput !== 'string' || !event.lastUserInput.trim()
+    || jsonBytes(event.lastUserInput) > contextLimits.maximum - 128 || hasLikelySecret(event.lastUserInput))
+}
+
+async function reviewAction(event, action, delegation, review, loadContext, loadHistory) {
+  const [user, history] = await Promise.all([loadContext(delegation?.authorityEvent ?? event), loadHistory(event)])
+  const delegatedContext = delegation && { chain: delegation.chain, rootAnswers: delegation.answers }
+  const request = { userContext: user, agentContext: { delegation: delegatedContext, history, action } }
+  if (!fitReviewHistory(request)) return { allow: false, reason: '审查上下文超过 176 KiB。请缩小本次送审范围后重试。' }
+  if (delegatedContext && !user.messages.some(message => typeof message.text === 'string') && !delegatedContext.rootAnswers.length) {
+    return { allow: false, reason: '无法核实根会话的用户授权。请主 Agent 向用户确认。' }
   }
+  return review(request)
+}
+
+function containsPath(root, target) {
+  const suffix = relative(root, target)
+  return suffix !== '..' && !suffix.startsWith('..' + sep) && !isAbsolute(suffix)
+}
+
+async function decideFile(event, operation, review, loadContext, loadHistory, loadDelegation) {
+  const { args, name } = event.toolCall
+  const path = fileToolPath(args?.Path)
+  if (!path) return reject('无法核实文件路径。请使用明确的本机绝对路径后重试。')
+  const roots = Array.isArray(event.workspacePaths) ? event.workspacePaths.map(fileToolPath).filter(Boolean) : []
+  if (roots.some(root => containsPath(root, path))) return { decision: 'allow' }
+  const primary = directUser(event)
+  if (unverifiedUser(event, primary) || hasLikelySecret(path)) {
+    return reject('无法核实用户授权，或文件路径可能含敏感信息。请核对后重试。')
+  }
+  const target = fileToolTarget(path, operation === 'write')
+  if (!target) return reject('无法核实目标文件或其上级目录。请检查路径后重试。')
+
+  try {
+    const timestamp = new Date().toISOString()
+    const delegation = primary ? undefined : await loadDelegation(event, timestamp)
+    if (!primary && !delegation?.workspaces.some(root => roots.some(path => relative(root, path) === ''))) {
+      return reject('无法核实子 Agent 的委派工作区。请交由主 Agent 核对后提交。')
+    }
+    const action = { timestamp, scope: roots.length ? 'outside-workspace' : 'standalone',
+      tool: name, operation, path, targetExists: target.exists,
+      overwrite: operation === 'write' && args.Overwrite === true || undefined,
+      append: operation === 'write' && args.Append === true || undefined,
+      files: [],
+    }
+    const verdict = await reviewAction(event, action, delegation, review, loadContext, loadHistory)
+    if (verdict?.allow !== true) return reject(reviewerReason(verdict, '独立审查未同意这次文件访问。'))
+    if (!target.unchanged()) return reject('目标文件或目录在审查期间发生变化，请检查后重新提交。')
+    return approve('独立审查模型已放行。')
+  } catch {
+    return reject('未能核实这次文件访问的审查结果，请检查后重试。')
+  }
+}
+
+export async function decide(event, review, loadContext = userContext, loadHistory = agentHistory, loadDelegation = resolveDelegation) {
+  if (event?.hookEventName !== 'PreToolUse') return { decision: 'allow' }
+  const operation = fileOperations.get(event.toolCall?.name)
+  if (operation) return decideFile(event, operation, review, loadContext, loadHistory, loadDelegation)
+  if (event.toolCall?.name !== 'run_command') return { decision: 'allow' }
   const attemptedAt = new Date().toISOString()
   const args = event.toolCall.args
   if (!args || Array.isArray(args) || typeof args !== 'object'
@@ -93,9 +151,7 @@ export async function decide(event, review, loadContext = userContext, loadHisto
   if (fastPath) return approve(fastPath + '.')
 
   const primary = directUser(event)
-  if ((primary && (typeof event.lastUserInput !== 'string' || !event.lastUserInput.trim()
-    || Buffer.byteLength(JSON.stringify(event.lastUserInput)) > contextLimits.maximum - 128 || hasLikelySecret(event.lastUserInput)))
-    || [JSON.stringify(args), cwd, scope?.root].some(hasLikelySecret)) {
+  if (unverifiedUser(event, primary) || [JSON.stringify(args), cwd, scope?.root].some(hasLikelySecret)) {
     return reject('授权上下文缺失、过长或可能含敏感信息，请向用户核实需求或缩小命令范围后重试。')
   }
   const readTargets = ordinaryRead(args.CommandLine, cwd)
@@ -118,9 +174,7 @@ export async function decide(event, review, loadContext = userContext, loadHisto
       remaining -= item.size
       return item
     })
-    const [user, history] = await Promise.all([loadContext(delegation?.authorityEvent ?? event), loadHistory(event)])
-    const delegatedContext = delegation && { chain: delegation.chain, rootAnswers: delegation.answers }
-    const request = { userContext: user, agentContext: { delegation: delegatedContext, history, action: {
+    const action = {
       timestamp: attemptedAt,
       scope: scope ? 'workspace' : standalone ? 'standalone' : 'outside-workspace',
       workspace: scope?.root ?? null,
@@ -130,12 +184,8 @@ export async function decide(event, review, loadContext = userContext, loadHisto
       intent: summary,
       verifiedReadTargets: readTargets ?? [],
       files: evidence.map(({ path, text }) => ({ path, text })),
-    } } }
-    if (!fitReviewHistory(request)) return reject('审查上下文超过 176 KiB。请减少与命令无关的附件后重试。')
-    if (delegatedContext && !user.messages.some(message => typeof message.text === 'string') && !delegatedContext.rootAnswers.length) {
-      return reject('无法核实根会话的用户授权。请主 Agent 向用户确认。')
     }
-    verdict = await review(request)
+    verdict = await reviewAction(event, action, delegation, review, loadContext, loadHistory)
   } catch (error) {
     if (error instanceof EvidenceSizeError) {
       return reject('附带文件合计超过 75 KiB。请仅附上与本次命令有关的完整文件后重试。')

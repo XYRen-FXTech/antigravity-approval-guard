@@ -10,6 +10,16 @@
             "timeout": 95
           }
         ]
+      },
+      {
+        "matcher": "^(read_file|write_file|edit_file)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./src/hook.js --file",
+            "timeout": 95
+          }
+        ]
       }
     ],
     "PostToolUse": [

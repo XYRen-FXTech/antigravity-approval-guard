@@ -1,5 +1,5 @@
 import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs'
-import { extname, isAbsolute, parse, relative, resolve, sep } from 'node:path'
+import { dirname, extname, isAbsolute, parse, relative, resolve, sep } from 'node:path'
 
 const privateName = /secret|credential|password|passwd|token|^id_(?:rsa|ed25519)|\.(?:pem|key|p12|pfx|kdbx)$/i
 const privateDirectory = /^(?:\.aws|\.azure|\.codex|\.git|\.gnupg|\.kube|\.ssh)$/i
@@ -100,6 +100,47 @@ export function readTarget(cwd, requested) {
 
 function sameFile(a, b) {
   return ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].every(key => a[key] === b[key])
+}
+
+export function fileToolPath(value) {
+  if (!localPath(value) || !isAbsolute(value)) return
+  const root = parse(value).root
+  if (sep === '\\' && !/^[A-Za-z]:[\\/]$/.test(root)) return
+  const parts = value.slice(root.length).split(/[\\/]/).filter(Boolean)
+  if (parts.some(part => /[. ]$/.test(part) || deviceName.test(part))) return
+  return resolve(value)
+}
+
+function fileSnapshot(path, canCreate) {
+  try {
+    const file = lstatSync(path, { throwIfNoEntry: false })
+    if (file) {
+      if (file.isFile() && file.nlink === 1 && relative(path, realpathSync(path)) === '') return { path, file }
+      return
+    }
+    if (!canCreate) return
+    let parent = dirname(path)
+    let dir = lstatSync(parent, { throwIfNoEntry: false })
+    while (!dir && dirname(parent) !== parent) {
+      parent = dirname(parent)
+      dir = lstatSync(parent, { throwIfNoEntry: false })
+    }
+    if (dir?.isDirectory() && relative(parent, realpathSync(parent)) === '') return { path: parent, dir }
+  } catch {}
+}
+
+export function fileToolTarget(path, canCreate) {
+  const before = fileSnapshot(path, canCreate)
+  if (!before) return
+  return {
+    exists: Boolean(before.file),
+    unchanged() {
+      const after = fileSnapshot(path, canCreate)
+      if (!after || relative(before.path, after.path) !== '') return false
+      if (before.file && after.file) return sameFile(before.file, after.file)
+      return before.dir && after.dir && before.dir.dev === after.dir.dev && before.dir.ino === after.dir.ino
+    },
+  }
 }
 
 export class EvidenceSizeError extends Error {}

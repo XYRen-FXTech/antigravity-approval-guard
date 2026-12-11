@@ -63,6 +63,17 @@ test('an answer inferred from the transcript carries context without verified us
   assert.deepEqual(entry.questions, questions)
 })
 
+test('native status updates expose a file-access reason only when the Agent supplies one explicitly', async t => {
+  const { event, options, add } = fixture(t)
+  add({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'update_focus', args: { focus: JSON.stringify('Normal update') } }] })
+  add({ type: 'GENERIC' })
+  const explanation = 'C:/test/notes.md — compare the settings the user asked about.'
+  add({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'update_focus', args: { focus: JSON.stringify('ApprovalGuardReason: ' + explanation) } }] })
+  add({ type: 'GENERIC' })
+  const history = await agentHistory(event, options)
+  assert.deepEqual(history.map(item => item.parameters), [{}, { fileAccessReason: explanation }])
+})
+
 test('execution history shrinks from 120 KiB to 50 KiB and then appends', async t => {
   const { event, options, add } = fixture(t)
   const write = n => add({ type: 'PLANNER_RESPONSE', content: `${n}:` + 'a'.repeat(4950) })
