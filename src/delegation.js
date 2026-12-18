@@ -1,5 +1,4 @@
 import { homedir } from 'node:os'
-import { relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { rootAnswers } from './agent-context.js'
 import { conversationTranscript, timestamp, transcriptEntries, transcriptLocation } from './transcript.js'
@@ -10,8 +9,8 @@ function childLink(call, result, home, surface) {
   try {
     const content = result.content
     const child = typeof content === 'string' ? JSON.parse(content.slice(content.indexOf('{'), content.lastIndexOf('}') + 1)) : content
-    const path = conversationTranscript(home, surface, child.conversationId)
-    if (!path || relative(fileURLToPath(child.logAbsoluteUri), path) !== '' || !Array.isArray(child.workspaceUris)) return
+    const path = conversationTranscript(home, surface, child.conversationId, fileURLToPath(child.logAbsoluteUri))
+    if (!path || !Array.isArray(child.workspaceUris)) return
     const args = Array.isArray(call.args?.Subagents) ? call.args.Subagents.length === 1 && call.args.Subagents[0] : call.args
     if (typeof args?.Prompt !== 'string' || !args.Prompt.trim() || hasLikelySecret(args.Prompt)) return
     return { id: child.conversationId, path, workspaces: child.workspaceUris.map(uri => fileURLToPath(uri)),
@@ -53,7 +52,8 @@ export async function resolveDelegation(event, attemptedAt, home = homedir()) {
     const queue = root.children.map(link => ({ link, chain: [link.task] }))
     const visited = new Set([rootId])
     for (const { link, chain } of queue) {
-      if (link.id === event.conversationId && relative(link.path, child.path) === '') {
+      // The host may link the compact log and pass the full log to the hook.
+      if (link.id === event.conversationId) {
         return { authorityEvent, chain, workspaces: link.workspaces, answers: rootAnswers(authorityEvent, attemptedAt, home) }
       }
       if (visited.has(link.id) || chain.length >= 10) continue

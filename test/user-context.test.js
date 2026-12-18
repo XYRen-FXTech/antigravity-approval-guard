@@ -2,8 +2,10 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
+import { agentHistory } from '../src/agent-context.js'
 import { contextLimits, userContext } from '../src/user-context.js'
 
 test('a sensitive latest hook message is represented as a gap', async () => {
@@ -29,6 +31,44 @@ function fixture(t) {
       if (!Object.keys(fields).length) event.lastUserInput = text
     } }
 }
+
+test('a resumed conversation restores original requests and tool history from the full log', async t => {
+  const { event, options, home } = fixture(t)
+  const full = join(dirname(event.transcriptPath), 'transcript_full.jsonl')
+  const start = '2025-01-01T00:00:00Z'
+  const latest = 'Continue after restart.'
+  const rows = [
+    { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>Prepare the local repository.</USER_REQUEST>' },
+    { source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'Checked the working directory.' },
+    { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `<USER_REQUEST>\n${latest}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>host data</ADDITIONAL_METADATA>` },
+    { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Later message' },
+  ]
+  writeFileSync(full, rows.map((row, step_index) => JSON.stringify({ ...row, step_index, created_at: start, status: 'DONE' })).join('\n'))
+  for (const hint of [full, pathToFileURL(full).href, '~/' + relative(home, full), undefined]) {
+    const resumed = { ...event, transcriptPath: hint, stepIdx: 3, lastUserInput: latest }
+    const context = await userContext(resumed, undefined, options)
+    assert.deepEqual(context.messages, [{ timestamp: start, text: 'Prepare the local repository.' }, { timestamp: start, text: latest }])
+    assert.equal(context.historyIncomplete, undefined)
+    assert.deepEqual(await agentHistory(resumed, options), [{ timestamp: start, summary: 'Checked the working directory.' }])
+  }
+})
+
+test('missing or conflicting paths cannot load authorization from another conversation or surface', async t => {
+  const { event, options, add, home } = fixture(t)
+  add('Previous approval.')
+  add('Continue.')
+  const other = join(home, '.gemini', 'antigravity-cli', 'brain', event.conversationId, '.system_generated', 'logs', 'transcript.jsonl')
+  mkdirSync(dirname(other), { recursive: true })
+  writeFileSync(other, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', step_index: 0, status: 'DONE', content: 'Wrong grant' }))
+  for (const hint of [undefined, join(home, 'forged.jsonl'), 'file://%%%']) {
+    const context = await userContext({ ...event, transcriptPath: hint }, undefined, options)
+    assert.equal(context.historyIncomplete, true)
+    assert.deepEqual(context.messages, [{ timestamp: null, text: 'Continue.' }])
+  }
+  const artifactDirectoryPath = join(home, '.gemini', 'antigravity', 'brain', event.conversationId)
+  const selected = await userContext({ ...event, transcriptPath: '', artifactDirectoryPath }, undefined, options)
+  assert.deepEqual(selected.messages.map(item => item.text), ['Previous approval.', 'Continue.'])
+})
 
 test('retain prior user authorization without importing model text, truncated inputs or other conversations', async t => {
   const { add, home, event, options } = fixture(t)

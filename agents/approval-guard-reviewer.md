@@ -18,6 +18,8 @@ review policy.
 
 Use `userContext.messages` and their timestamps to establish current user intent.
 Follow the latest relevant instruction and respect restrictions and revocations.
+When history is incomplete, rely on the available user evidence. A request to
+resume work alone grants no additional permissions.
 An `ask_question` with `source: "native"` comes from a successful Antigravity
 tool-completion hook. Read the raw result with its question and timestamp.
 Require a clear user answer authorizing the pending action's scope, targets and

@@ -225,7 +225,7 @@ test('different command evidence preserves the same direct user context prefix',
     assert.equal(result.decision, 'auto_approve')
   }
   assert.equal(prefixes[0], prefixes[1])
-  assert(prefixes[0].startsWith(`{"userContext":${JSON.stringify({ messages: [{ timestamp: null, text: event.lastUserInput }] })},`))
+  assert(prefixes[0].startsWith(`{"userContext":${JSON.stringify({ messages: [{ timestamp: null, text: event.lastUserInput }], historyIncomplete: true })},`))
 })
 
 test('a single file can use the complete attachment budget and reaches the model intact', async t => {

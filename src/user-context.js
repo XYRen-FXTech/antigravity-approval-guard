@@ -19,16 +19,28 @@ function latestUserMessage(event) {
   return [[event.stepIdx, { timestamp: null, text: originalText(event.lastUserInput) }]]
 }
 
+function requestText(content) {
+  if (typeof content !== 'string') return
+  // The transcript wraps the prompt, while lastUserInput contains only its text.
+  const end = content.lastIndexOf('</USER_REQUEST>')
+  if (content.startsWith('<USER_REQUEST>') && end >= 0) {
+    const after = content.slice(end + '</USER_REQUEST>'.length).trimStart()
+    if (!after || after.startsWith('<ADDITIONAL_METADATA>')) return content.slice('<USER_REQUEST>'.length, end).trim()
+  }
+  return content
+}
+
 async function userMessages(event, path) {
   const records = new Map()
   let incomplete = false
   for await (const entry of transcriptEntries(path, event.stepIdx, line => line.includes('USER_EXPLICIT'))) {
     if (!entry) { incomplete = true; continue }
     if (entry.source !== 'USER_EXPLICIT' || entry.type !== 'USER_INPUT' || entry.status !== 'DONE') continue
-    const text = entry.truncated_fields?.includes('content') ? null : originalText(entry.content)
+    const text = entry.truncated_fields?.includes('content') ? null : originalText(requestText(entry.content))
     if (text === null) incomplete = true
     records.set(entry.step_index, { timestamp: timestamp(entry.created_at), text })
   }
+  if (!records.size && event.stepIdx > 0) incomplete = true
   const messages = [...records].sort(([a], [b]) => a - b)
   const last = messages.at(-1)
   const [latest] = latestUserMessage(event)
@@ -91,7 +103,7 @@ export async function userContext(event, compact, options = {}) {
   if (!directUser(event)) return compose('', fallbackLatest, fallbackIncomplete)
   try {
     const path = transcriptPath(event, home)
-    if (!path) return compose('', fallbackLatest, fallbackIncomplete)
+    if (!path) return compose('', fallbackLatest, true)
     const { messages, incomplete } = await userMessages(event, path)
     const root = options.store ?? join(process.env.PLUGIN_DATA || join(home, '.gemini', 'approval-guard'), 'user-context')
     const file = join(root, hash(path) + '.json')

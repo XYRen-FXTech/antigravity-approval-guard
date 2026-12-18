@@ -43,6 +43,9 @@ test('a delegated command reaches the reviewer with root user authority and chil
   transcript(rootId, [{ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: instruction },
     ...delegation(childId, 'Validate the current implementation with npm test.')])
   transcript(childId, [{ type: 'PLANNER_RESPONSE', content: 'Reviewed the test configuration.' }])
+  event.transcriptPath = join(dirname(event.transcriptPath), 'transcript_full.jsonl')
+  writeFileSync(event.transcriptPath, JSON.stringify({ step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE',
+    created_at: time, status: 'DONE', content: 'Reviewed the test configuration.' }))
   const result = await decide(event, async request => {
     assert.deepEqual(request.userContext.messages, [{ timestamp: time, text: instruction }])
     assert.match(request.agentContext.delegation.chain[0].description, /npm test/)
