@@ -68,7 +68,7 @@ export function reviewInput(request) {
 }
 
 async function runAgent(content, agent, schema, timeoutSeconds) {
-  const model = process.env.ANTIGRAVITY_APPROVAL_MODEL || 'gemini-4-hydrogen-medium'
+  const model = process.env.ANTIGRAVITY_APPROVAL_MODEL || 'gemini-helium-medium'
   if (!/^[a-z0-9][a-z0-9_.-]{0,99}$/i.test(model)) throw new Error('Invalid model name')
   const settings = {
     modelProvider: '', agentMode: '', toolPermission: 'strict', useG1Credits: false,

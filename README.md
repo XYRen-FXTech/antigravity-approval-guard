@@ -27,7 +27,7 @@ agy plugin install .
 
 插件开启时，原生 `read_file`、`write_file` 和 `edit_file` 在工作区内交回 Antigravity，在工作区外则送审。钩子看不到原生权限的预判结果，因此工作区外已经会自动放行的调用也会送审。希望完全使用原生权限时，可关闭 Approval Guard。文件审查沿用用户原话、原生答复、委派和执行历史。待执行操作提供目标绝对路径和写入方式，省略待写入内容和编辑差异。
 
-审查默认使用 `gemini-4-hydrogen-medium`。可通过环境变量 `ANTIGRAVITY_APPROVAL_MODEL` 改为同一套餐下的模型。CLI 装在其他位置时，用 `ANTIGRAVITY_APPROVAL_AGY` 指定官方可执行文件的绝对路径。环境变量需要对启动桌面版或 CLI 的进程可见。审查进程使用官方账号认证并关闭 AI Credits 超额使用。审查进程也会跳过 CLI 自动更新检查，避免后台更新器在 Windows 上弹出控制台。
+命令审查、工作区外文件审查和用户上下文压缩默认使用 Gemini Helium 中等思考档（`gemini-helium-medium`）。可通过环境变量 `ANTIGRAVITY_APPROVAL_MODEL` 改为同一套餐下的模型。CLI 装在其他位置时，用 `ANTIGRAVITY_APPROVAL_AGY` 指定官方可执行文件的绝对路径。环境变量需要对启动桌面版或 CLI 的进程可见。审查进程使用官方账号认证并关闭 AI Credits 超额使用。审查进程也会跳过 CLI 自动更新检查，避免后台更新器在 Windows 上弹出控制台。
 
 当前桌面版的命令钩子不提供本次会话的有效权限模式。如果当前任务需要用 Turbo 全程交给 Antigravity 原生权限管理，请在已安装插件中关闭 Approval Guard。
 
